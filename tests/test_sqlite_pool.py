@@ -38,6 +38,7 @@ SQLite 数据源任务池单元测试
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import threading
 
 import pytest
@@ -142,6 +143,87 @@ def test_sqlite_failed_constructor_closes_allocated_connection(tracked_sqlite):
     with pytest.raises(ValueError, match="不存在"):
         SQLiteTaskPool(path, "missing", ["input"], {"answer": "output"})
     assert_connections_closed(opened)
+
+
+@pytest.mark.parametrize(
+    "answer,missing_row,action",
+    [
+        pytest.param(7, False, sqlite3.SQLITE_DENY, id="commit-number"),
+        pytest.param("7", False, sqlite3.SQLITE_DENY, id="commit-text"),
+        pytest.param(7, True, sqlite3.SQLITE_DENY, id="statement-rollback"),
+        pytest.param(7, False, sqlite3.SQLITE_IGNORE, id="ignored-commit"),
+        pytest.param(7, True, sqlite3.SQLITE_IGNORE, id="ignored-rollback"),
+    ],
+)
+def test_sqlite_open_transaction_cannot_confirm_write(
+    tracked_sqlite, answer, missing_row, action
+):
+    path, opened = tracked_sqlite
+    pool = SQLiteTaskPool(path, "tasks", ["input"], {"answer": "output"})
+    writer = opened[0]
+    results = {1: {"answer": answer}}
+    if missing_row:
+        results[2] = {"answer": "missing"}
+
+    def interrupt_transaction_end(code, operation, *_):
+        if code == sqlite3.SQLITE_TRANSACTION and operation in ("COMMIT", "ROLLBACK"):
+            return action
+        return sqlite3.SQLITE_OK
+
+    query = "SELECT output FROM tasks WHERE id = 1"
+    try:
+        writer.set_authorizer(interrupt_transaction_end)
+        write = pool.update_task_results("write", results)
+        expected = "rollback_failed" if missing_row else "commit_outcome_unknown"
+        assert all(item.code == expected for item in write.items)
+        assert writer.in_transaction
+        assert writer.execute(query).fetchone()[0] == "7"
+        with closing(sqlite3.connect(path)) as reader:
+            assert reader.execute(query).fetchone()[0] is None
+
+        checked = pool.reconcile_task_results("check", results)
+        for receipt in (write, checked):
+            assert receipt.atomic
+            assert [item.record_id for item in receipt.items] == list(results)
+            assert all(
+                item.disposition == CommitDisposition.INDETERMINATE
+                for item in receipt.items
+            )
+    finally:
+        pool.close()
+    with closing(sqlite3.connect(path)) as reader:
+        assert reader.execute(query).fetchone()[0] is None
+
+
+def test_sqlite_next_batch_waits_for_previous_rollback(tracked_sqlite):
+    path, opened = tracked_sqlite
+    pool = SQLiteTaskPool(path, "tasks", ["input"], {"answer": "output"})
+    writer = opened[0]
+
+    def refuse_end(code, operation, *_):
+        if code == sqlite3.SQLITE_TRANSACTION and operation in ("COMMIT", "ROLLBACK"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    try:
+        writer.execute("INSERT INTO tasks VALUES (2, 'next', NULL)")
+        writer.set_authorizer(refuse_end)
+        first = pool.update_task_results("first", {1: {"answer": "uncommitted"}})
+        assert first.items[0].disposition == CommitDisposition.INDETERMINATE
+        second = {2: {"answer": "done"}}
+        blocked = pool.update_task_results("blocked", second)
+        assert blocked.items[0].disposition == CommitDisposition.INDETERMINATE
+        query = "SELECT output FROM tasks WHERE id = 2"
+        assert writer.execute(query).fetchone()[0] is None
+        writer.set_authorizer(None)
+        assert pool.update_task_results("next", second).committed_ids == (2,)
+    finally:
+        pool.close()
+    with closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("SELECT output FROM tasks ORDER BY id").fetchall() == [
+            (None,),
+            ("done",),
+        ]
 
 
 @pytest.mark.asyncio

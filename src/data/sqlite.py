@@ -771,8 +771,26 @@ class SQLiteTaskPool(BaseTaskPool):
 
         conn = self._get_connection()
         cursor = conn.cursor()
+
+        def rollback() -> WritebackReceipt | None:
+            try:
+                cursor.execute("ROLLBACK")
+                if not conn.in_transaction:
+                    return None
+                message = "SQLite 回滚后事务仍未结束"
+            except Exception as error:
+                message = str(error)
+            return WritebackReceipt.indeterminate(
+                batch_id, results, code="rollback_failed", message=message, atomic=True
+            )
+
         statement_failure: WritebackItem | None = None
         try:
+            # 任务独占连接。上一批若留下未结束的事务，先确认回滚再开始新批次。
+            if conn.in_transaction:
+                failure = rollback()
+                if failure is not None:
+                    return failure
             cursor.execute("BEGIN TRANSACTION")
             for record_id, values in updates.items():
                 set_parts = [f"[{column}] = ?" for column in values]
@@ -804,16 +822,9 @@ class SQLiteTaskPool(BaseTaskPool):
                     break
 
             if statement_failure is not None:
-                try:
-                    cursor.execute("ROLLBACK")
-                except Exception as rollback_error:
-                    return WritebackReceipt.indeterminate(
-                        batch_id,
-                        results,
-                        code="rollback_failed",
-                        message=str(rollback_error),
-                        atomic=True,
-                    )
+                failure = rollback()
+                if failure is not None:
+                    return failure
                 return WritebackReceipt(
                     batch_id=batch_id,
                     submitted_ids=tuple(results),
@@ -836,11 +847,11 @@ class SQLiteTaskPool(BaseTaskPool):
 
             try:
                 cursor.execute("COMMIT")
+                if conn.in_transaction:
+                    raise sqlite3.OperationalError("SQLite 提交后事务仍未结束")
             except Exception as commit_error:
-                try:
-                    cursor.execute("ROLLBACK")
-                except Exception:
-                    pass
+                if conn.in_transaction:
+                    rollback()
                 return WritebackReceipt.indeterminate(
                     batch_id,
                     results,
@@ -864,6 +875,15 @@ class SQLiteTaskPool(BaseTaskPool):
         if not results:
             return WritebackReceipt.committed(batch_id, (), atomic=True)
         conn = self._get_connection()
+        if conn.in_transaction:
+            # 回滚失败后，原连接仍能读到未提交的更新，整批结果都无法据此确认。
+            return WritebackReceipt.indeterminate(
+                batch_id,
+                results,
+                code="reconciliation_failed",
+                message="SQLite 事务尚未结束，无法确认写回结果",
+                atomic=True,
+            )
         cursor = conn.cursor()
         items: list[WritebackItem] = []
         try:
