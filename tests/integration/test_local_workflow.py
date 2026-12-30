@@ -1,16 +1,17 @@
 """真实 loopback HTTP 与临时 CSV；无需外部凭据，必须保持 integration 标记。"""
 
+import json
 from pathlib import Path
 import runpy
 import subprocess
 import sys
+from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
 
 def test_smoke_cleanup_signals_children_even_after_bootloader_exits(monkeypatch):
-    from types import SimpleNamespace
-
     root = Path(__file__).resolve().parents[2]
     module = runpy.run_path(str(root / ".github/scripts/smoke_workflow.py"))
     signals = []
@@ -27,8 +28,6 @@ def test_smoke_cleanup_signals_children_even_after_bootloader_exits(monkeypatch)
 
 
 def test_smoke_cleanup_uses_taskkill_tree_on_windows(monkeypatch):
-    from types import SimpleNamespace
-
     root = Path(__file__).resolve().parents[2]
     stop = runpy.run_path(str(root / ".github/scripts/smoke_workflow.py"))[
         "stop_process"
@@ -42,6 +41,67 @@ def test_smoke_cleanup_uses_taskkill_tree_on_windows(monkeypatch):
     )
     stop(SimpleNamespace(pid=1234, poll=lambda: None, wait=lambda timeout: 0))
     assert calls == [["taskkill", "/PID", "1234", "/T", "/F"]]
+
+
+def test_smoke_failure_collects_late_trace_without_printing_log(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    module = runpy.run_path(str(root / ".github/scripts/smoke_workflow.py"))
+    describe = module["_failure_summary"]
+    error = HTTPError("http://localhost/api/v1/jobs/" + "a" * 36, 500, "", {}, None)
+    path = tmp_path / "gui.log"
+    waits = []
+    with path.open("wb") as writer:
+        writer.write(b"private startup message\n" * 2000)
+        writer.flush()
+
+        def late_trace(delay):
+            waits.append(delay)
+            writer.write(
+                b"Traceback (most recent call last):\r\n"
+                b'  File "C:\\private\\server.py", line 991, in api_v1_get_job\r\n'
+                b'  File "C:\\private\\io.py", line 59, in read_json\r\n'
+                b"PermissionError: [WinError 32] private filename and payload\r\n"
+            )
+            writer.flush()
+
+        monkeypatch.setitem(
+            describe.__globals__, "time", SimpleNamespace(sleep=late_trace)
+        )
+        result = describe(error, [writer])
+    assert len(waits) == 1
+    assert result == {
+        "stage": "job_status",
+        "http": 500,
+        "gui": {
+            "exception": "PermissionError",
+            "WinError": 32,
+            "frames": ["api_v1_get_job:991", "read_json:59"],
+        },
+    }
+    assert "private" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("status", [404, 500])
+def test_smoke_diagnostic_wait_is_bounded_and_only_for_server_errors(
+    tmp_path, monkeypatch, status
+):
+    root = Path(__file__).resolve().parents[2]
+    module = runpy.run_path(str(root / ".github/scripts/smoke_workflow.py"))
+    describe = module["_failure_summary"]
+    waits = []
+    monkeypatch.setitem(
+        describe.__globals__, "time", SimpleNamespace(sleep=waits.append)
+    )
+    error = HTTPError("http://localhost/test", status, "", {}, None)
+    with (tmp_path / "gui.log").open("wb") as writer:
+        writer.write(b"private content\xff\n")
+        writer.flush()
+        result = describe(error, [writer])
+    assert result == {"stage": "http", "http": status}
+    if status == 500:
+        assert 0 < sum(waits) <= 0.5
+    else:
+        assert not waits
 
 
 @pytest.mark.integration

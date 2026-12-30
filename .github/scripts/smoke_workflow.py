@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import csv
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -104,6 +105,68 @@ def request(url, *, method="GET", payload=None, authorized=True, headers=None):
     )
     with build_opener(ProxyHandler({})).open(req, timeout=5) as response:
         return json.loads(response.read())
+
+
+def _trace_summary(path: Path) -> dict:
+    # 独立打开，避免移动子进程仍在写入的日志句柄。只读取有界尾部。
+    limit = 32 * 1024
+    with path.open("rb") as stream:
+        stream.seek(max(0, stream.seek(0, os.SEEK_END) - limit))
+        tail = stream.read(limit).decode("utf-8", errors="replace")
+    trace = tail.rsplit("Traceback (most recent call last):", 1)[-1]
+    # 只输出已知异常、系统错误码和调用位置，不回显路径、源码行或异常正文。
+    frames = re.findall(
+        r'(?m)^[ \t|]*File "[^"\r\n]+", line ([0-9]{1,6}), in '
+        r"(api_v1_get_job|get_state|get_request|_validate_state_identity|read_json|"
+        r"from_dict|to_dict|atomic_write_json|update_state|save_shard|claim_job)\r?$",
+        trace,
+    )
+    errors = re.findall(
+        r"(?m)^[ \t|]*(?:[\w.]+\.)?"
+        r"(PermissionError|FileNotFoundError|OSError|TimeoutError|JobRepositoryError|"
+        r"JSONDecodeError|UnicodeDecodeError|ValueError|KeyError|TypeError|RuntimeError|"
+        r"AttributeError|ImportError|ModuleNotFoundError)"
+        r"(?::(?: \[(Errno|WinError) ([0-9]{1,6})\])?|\r?$)",
+        trace,
+    )
+    summary = {}
+    if frames:
+        summary["frames"] = [f"{name}:{line}" for line, name in frames[-8:]]
+    if errors:
+        summary["exception"], kind, number = errors[-1]
+        if kind:
+            summary[kind] = int(number)
+    return summary
+
+
+def _failure_summary(error: Exception, logs) -> dict:
+    report = {"stage": "workflow"}
+    server_error = isinstance(error, HTTPError) and 500 <= error.code < 600
+    if isinstance(error, HTTPError):
+        report["http"] = error.code
+        report["stage"] = (
+            "job_status"
+            if re.search(r"/api/v1/jobs/[0-9a-f-]{36}$", error.geturl())
+            else "http"
+        )
+    for log in logs:
+        path = Path(log.name)
+        if path.stem not in {"worker", "gateway", "gui"}:
+            continue
+        # ASGI 可能先发出 500，再写入异常。只等 Control 日志，累计最多 0.5 秒。
+        wait = server_error and path.stem == "gui"
+        for delay in ((0, 0.025, 0.075, 0.15, 0.25) if wait else (0,)):
+            if delay:
+                time.sleep(delay)
+            try:
+                summary = _trace_summary(path)
+            except OSError:
+                summary = {"log": "unavailable"}
+            if "exception" in summary:
+                break
+        if summary:
+            report[path.stem] = summary
+    return report
 
 
 @contextmanager
@@ -207,25 +270,21 @@ def environment(binary=None, *, separate_worker=False):
                 deadline = time.monotonic() + 50
                 while True:
                     if process.poll() is not None:
-                        log.seek(0)
-                        raise RuntimeError(f"{kind} exited: {log.read()}")
+                        raise RuntimeError(
+                            f"{kind} exited with code {process.returncode}"
+                        )
                     try:
                         request(url)
                         break
                     except (URLError, TimeoutError):
                         if time.monotonic() >= deadline:
-                            log.seek(0)
-                            raise RuntimeError(
-                                f"{kind} startup timed out: {log.read()[-4000:]}"
-                            )
+                            raise RuntimeError(f"{kind} startup timed out")
                         time.sleep(0.1)
             yield f"http://127.0.0.1:{control_port}", workspace, command
-        except Exception:
-            # CI 的任务提交/回读失败也要保留服务端诊断，而不只是启动失败。
-            for log in logs:
-                log.seek(0)
-                print(f"--- {Path(log.name).name} ---", file=sys.stderr)
-                print(log.read()[-4000:], file=sys.stderr)
+        except Exception as error:
+            # 诊断失败不能替换原始错误，也不重试业务请求。
+            with suppress(Exception):
+                print(json.dumps(_failure_summary(error, logs)), file=sys.stderr)
             raise
         finally:
             for process in reversed(processes):
