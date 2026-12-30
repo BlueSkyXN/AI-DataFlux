@@ -498,6 +498,13 @@ class FileJobRepository:
             existing = self.get_lease(job_id)
             if existing is not None and not existing.is_stale():
                 raise LeaseConflictError("job has an active claim")
+            # 扫描后仍可能有取消命令落盘，状态和回执却未能一起提交。
+            if any(
+                command.type == "cancel"
+                and state.command_receipts.get(command.command_id) is None
+                for command in self.list_commands(job_id)
+            ):
+                raise LeaseConflictError("job has a pending cancel command")
             now = utc_timestamp()
             lease = JobLease(
                 job_id=job_id,

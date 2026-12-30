@@ -46,7 +46,7 @@
 | `src/data/excel.py` 及 CSV 路径 | H1.4 / H2.3 | `UNREVIEWED` | 原有原子写回/readback 合同加上分离输入输出恢复、已提交结果保持、输入身份和同目标隔离 | — | 历史 [H1 local validation](./H1_LOCAL_VALIDATION.md) 未覆盖恢复覆盖反例；当前补充回归见 [正确性修复轮](./V4_LOCAL_VALIDATION.md) |
 | `src/data/feishu/bitable.py`、`src/data/feishu/sheet.py` | H1.4 | `UNREVIEWED` | 分页、分块、限流、逐记录 receipt、确认不明和真实授权环境 UAT 均有证据 | — | mock contract 通过；没有测试应用/测试表，真实 UAT 未执行 |
 | `src/jobs/models.py`、`src/jobs/io.py` | H2.1 / H2.3 | `UNREVIEWED` | Repository schema 独立版本化；原子文件语义、PreparedResult 引用/hash、终态优先级和损坏处理符合合同 | — | [H2 本地验证](./H2_LOCAL_VALIDATION.md)：state schema 2、revision、身份与恢复引用校验通过；缺接受 SHA |
-| `src/jobs/repository.py` | H2.1 / H2.2 | `UNREVIEWED` | ownership/mutation 锁分离；revision CAS 在 mutation lock 内；并发创建和状态变更无丢失更新 | — | [H2 本地验证](./H2_LOCAL_VALIDATION.md)：原子创建、锁分离、跨进程 CAS、claim/lease 通过；缺接受 SHA |
+| `src/jobs/repository.py` | H2.1 / H2.2 | `UNREVIEWED` | ownership/mutation 锁分离；revision CAS 在 mutation lock 内；并发创建和状态变更无丢失更新 | — | [H2 本地验证](./H2_LOCAL_VALIDATION.md)；[领取前核对未确认的取消命令](../tests/jobs/test_repository.py) |
 | `src/core/job_tracker.py` | H2.1 / H2.3 | `UNREVIEWED` | state/event/checkpoint 一致；`PENDING_COMMIT` 恢复点、orphan、hash 损坏和 reconciliation 可恢复 | — | [H2 本地验证](./H2_LOCAL_VALIDATION.md)：checkpoint 真相、orphan、hash 与失败回滚测试通过；缺接受 SHA |
 | `src/core/job_runner.py`、`src/jobs/worker.py` | H2.2 / H2.3 / H2.4 | `UNREVIEWED` | claim/lease、stale recovery、cancel/resume、进程中断和重复执行边界通过故障注入 | — | [H2 本地验证](./H2_LOCAL_VALIDATION.md)、[当前回归](./V4_LOCAL_VALIDATION.md)：lease 丢失、持续恢复、取消、初始化与资源清理测试通过；缺接受 SHA |
 | `src/jobs/scheduler.py`、`src/core/scheduler.py` | H2.5 | `UNREVIEWED` | FIFO/资源压力/并发 admission 可预测，无饥饿或超出已批准单机边界 | — | [H2 本地验证](./H2_LOCAL_VALIDATION.md)：FIFO、pressure、active limit、queue drain 通过；缺接受 SHA |

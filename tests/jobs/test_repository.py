@@ -162,6 +162,24 @@ def test_lease_conflict_heartbeat_staleness_and_takeover(
     assert takeover.owner_id == "worker-b"
 
 
+def test_claim_rechecks_cancel_published_after_command_scan(repository, created_job):
+    job_id = created_job.job_id
+    assert repository.list_commands(job_id) == []
+    control = FileJobRepository(repository.root)
+    cancel = JobCommand("late-cancel", job_id, "cancel")
+    control.add_command(cancel)
+    before = repository.get_state(job_id)
+
+    with pytest.raises(LeaseConflictError):
+        repository.claim_job(job_id, "worker")
+    assert repository.get_state(job_id) == before
+    assert repository.get_lease(job_id) is None
+
+    # 已经明确拒绝的历史命令不应阻止后续领取。
+    control.save_command_receipt(CommandReceipt(cancel.command_id, job_id, False))
+    assert repository.claim_job(job_id, "worker").status == JobStatus.RUNNING
+
+
 def test_recovery_uses_injected_resumability_decision(
     repository: FileJobRepository, created_job
 ):
