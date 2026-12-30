@@ -215,7 +215,8 @@ def test_sqlite_next_batch_waits_for_previous_rollback(tracked_sqlite):
         assert blocked.items[0].disposition == CommitDisposition.INDETERMINATE
         query = "SELECT output FROM tasks WHERE id = 2"
         assert writer.execute(query).fetchone()[0] is None
-        writer.set_authorizer(None)
+        # Python 3.10 不支持用 None 移除授权回调，恢复时显式放行。
+        writer.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
         assert pool.update_task_results("next", second).committed_ids == (2,)
     finally:
         pool.close()
