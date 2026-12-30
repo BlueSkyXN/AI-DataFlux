@@ -9,7 +9,7 @@ import yaml
 
 from src.control.job_service import JobService
 from src.jobs import JobCommand, JobStatus, ResourceSnapshot, RevisionConflictError
-from src.jobs import SupervisorConflictError
+from src.jobs import LeaseConflictError, SupervisorConflictError
 
 
 def _config(tmp_path):
@@ -454,6 +454,81 @@ async def test_recovery_defers_pending_cancel_if_command_read_fails(
     assert repo.get_state(target).status == JobStatus.CANCELLED
     assert repo.get_command_receipt(target, command.command_id).accepted
     assert service.scheduler.queued_job_ids == (healthy,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["commands", "receipt", "interrupted_during_scan"])
+async def test_interrupted_worker_keeps_unconfirmed_cancel_until_recovery(
+    tmp_path, monkeypatch, fault
+):
+    path = _config(tmp_path)
+    control = JobService(str(path))
+    service = JobService(str(path))
+    repo = service.repository
+    target, healthy = (
+        control.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(2)
+    )
+    running = repo.transition(target, JobStatus.RUNNING)
+    cancel = JobCommand(str(uuid4()), target, "cancel")
+    repo.add_command(cancel)
+
+    def fail(*_args):
+        raise OSError("temporary command read failure")
+
+    if fault == "interrupted_during_scan":
+        # 命令扫描已看到 running，随后 Worker 中断，旧快照不能生成拒绝回执。
+        read = repo.get_command_receipt
+
+        def interrupt(job_id, command_id):
+            control.repository.transition(job_id, JobStatus.INTERRUPTED)
+            return read(job_id, command_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "get_command_receipt", interrupt)
+            service._consume_commands()
+    else:
+        repo.transition(target, JobStatus.INTERRUPTED)
+        with monkeypatch.context() as patch:
+            name = "list_commands" if fault == "commands" else "get_command_receipt"
+            patch.setattr(repo, name, fail)
+            await service.recover()
+        # 同一轮的命令消费已经可以读到文件。
+        service._consume_commands()
+        assert service.scheduler.queued_job_ids == (healthy,)
+
+    state = repo.get_state(target)
+    assert state.status == JobStatus.INTERRUPTED
+    assert repo.get_command_receipt(target, cancel.command_id) is None
+    assert state.revision == running.revision + 1
+    await service.recover()
+    assert repo.get_state(target).status == JobStatus.QUEUED
+    with pytest.raises(LeaseConflictError):
+        repo.claim_job(target, "early-worker")
+    assert repo.get_lease(target) is None
+    service._consume_commands()
+    assert repo.get_state(target).status == JobStatus.CANCELLED
+    assert repo.get_command_receipt(target, cancel.command_id).accepted
+    assert service.scheduler.queued_job_ids == (healthy,)
+
+
+@pytest.mark.asyncio
+async def test_confirmed_rejection_does_not_cancel_recovered_job(tmp_path):
+    service = JobService(str(_config(tmp_path)))
+    repo = service.repository
+    job = service.submit(root_id="project", relative_path="config.yaml").job_id
+    repo.transition(job, JobStatus.INTERRUPTED)
+    with pytest.raises(ValueError, match="不能取消"):
+        service.cancel(job)
+    (command,) = repo.list_commands(job)
+    rejected = repo.get_command_receipt(job, command.command_id)
+    assert not rejected.accepted
+
+    await service.recover()
+    service._consume_commands()
+    assert service.scheduler.queued_job_ids == (job,)
+    assert repo.claim_job(job, "worker").status == JobStatus.RUNNING
+    assert repo.get_command_receipt(job, command.command_id) == rejected
 
 
 @pytest.mark.asyncio

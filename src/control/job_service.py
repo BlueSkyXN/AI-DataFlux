@@ -214,8 +214,11 @@ class JobService:
             raise ValueError(receipt.message)
         return updated
 
-    def _apply_command(self, command: JobCommand) -> tuple[JobState, CommandReceipt]:
-        state = self.repository.get_state(command.job_id)
+    def _apply_command(
+        self, command: JobCommand, *, state: JobState | None = None
+    ) -> tuple[JobState, CommandReceipt]:
+        if state is None:
+            state = self.repository.get_state(command.job_id)
         target = None
         message = "unsupported_command"
         if command.type == "cancel":
@@ -478,14 +481,23 @@ class JobService:
                     receipt = self.repository.get_command_receipt(
                         state.job_id, command.command_id
                     )
-                    if receipt is None:
-                        self._apply_command(command)
+                    if receipt is not None:
+                        continue
+                    # 运行中落盘的取消可能尚无回执，等中断任务恢复后再处理。
+                    if (
+                        command.type == "cancel"
+                        and state.status == JobStatus.INTERRUPTED
+                    ):
+                        break
+                    # 沿用核对时的版本。若此时 Worker 刚中断，提交会因版本冲突而推迟。
+                    state, _ = self._apply_command(command, state=state)
+                else:
+                    checked.add(state.job_id)
             except RevisionConflictError:
                 continue  # 外部 Control 更新了 revision，下轮重新检查。
             except Exception:
                 logging.warning("Job %s 命令核对失败，下轮重试", state.job_id)
                 continue
-            checked.add(state.job_id)
 
         # 本轮扫描可能遗漏上轮已排队的任务。仅从内存队列移出，下轮由 recover 重新发现。
         for job_id in self.scheduler.queued_job_ids:
