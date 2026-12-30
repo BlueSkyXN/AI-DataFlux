@@ -170,6 +170,41 @@ from .contracts import (
 IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def _has_real_affinity(declared_type: str) -> bool:
+    # SQLite 按子串和优先级确定列类型，例如 FLOATING POINT 先匹配 INT。
+    name = declared_type.upper()
+    if any(part in name for part in ("INT", "CHAR", "CLOB", "TEXT", "BLOB")):
+        return False
+    return any(part in name for part in ("REAL", "FLOA", "DOUB"))
+
+
+def _readback_checks(
+    expected: dict[str, Any], real_columns: set[str]
+) -> tuple[str, tuple[Any, ...]]:
+    """由 SQLite 按目标列的类型转换规则逐项比较，返回查询表达式和绑定参数。"""
+    checks = []
+    for column, value in expected.items():
+        if isinstance(value, (dict, list)) or (
+            isinstance(value, int) and not -(2**63) <= value < 2**63
+        ):
+            # sqlite3 无法绑定这些 JSON 值。只检查行是否存在，保留原有不匹配回执。
+            return "0", ()
+        parameter = "?"
+        if column.lower() in real_columns and (
+            isinstance(value, int)
+            or (
+                isinstance(value, str)
+                and re.fullmatch(r"\s*[+-]?[0-9]+\s*", value, re.ASCII)
+            )
+        ):
+            # REAL 写入时会把大整数转为双精度，比较时却可能保留精确整数。
+            # 仅对整数做转换，避免把普通文本强制转成 0。
+            parameter = "CAST(? AS REAL)"
+        # IS 支持 NULL，BINARY 保留大小写和尾空格。
+        checks.append(f"[{column}] COLLATE BINARY IS {parameter}")
+    return ", ".join(checks), tuple(expected.values())
+
+
 class SQLiteConnectionManager:
     """
     SQLite 连接管理器（线程与规范化数据库路径双重隔离）
@@ -832,6 +867,11 @@ class SQLiteTaskPool(BaseTaskPool):
         cursor = conn.cursor()
         items: list[WritebackItem] = []
         try:
+            real_columns = {
+                column["name"].lower()
+                for column in cursor.execute(f"PRAGMA table_info([{self.table_name}])")
+                if _has_real_affinity(column["type"])
+            }
             for record_id, row_result in results.items():
                 expected = {
                     col_name: row_result[alias]
@@ -849,10 +889,10 @@ class SQLiteTaskPool(BaseTaskPool):
                         )
                     )
                     continue
-                columns = ", ".join(f"[{column}]" for column in expected)
+                checks, params = _readback_checks(expected, real_columns)
                 cursor.execute(
-                    f"SELECT {columns} FROM [{self.table_name}] WHERE id = ?",
-                    (record_id,),
+                    f"SELECT {checks} FROM [{self.table_name}] WHERE id = ?",
+                    (*params, record_id),
                 )
                 row = cursor.fetchone()
                 if row is None:
@@ -865,7 +905,7 @@ class SQLiteTaskPool(BaseTaskPool):
                             False,
                         )
                     )
-                elif all(row[column] == value for column, value in expected.items()):
+                elif all(row):
                     items.append(WritebackItem(record_id, CommitDisposition.COMMITTED))
                 else:
                     items.append(

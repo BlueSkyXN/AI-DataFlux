@@ -525,6 +525,52 @@ class TestSQLiteTaskPool:
         assert receipt.items[1].code == "readback_mismatch"
         assert receipt.items[2].code == "record_not_found"
 
+    def test_reconciliation_respects_column_affinity_and_exact_text(self, tmp_path):
+        path = tmp_path / "affinity.db"
+        connection = sqlite3.connect(path)
+        connection.executescript(
+            """
+            CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY, input TEXT, label TEXT COLLATE NOCASE,
+                score INTEGER, estimate REAL, raw BLOB
+            );
+            INSERT INTO tasks (id, input) VALUES (1, 'a'), (2, 'b'), (3, 'c');
+            """
+        )
+        connection.close()
+        columns = {key: key for key in ("label", "score", "estimate", "raw")}
+        pool = SQLiteTaskPool(path, "tasks", ["input"], columns)
+        try:
+            large = 2**53 + 1
+            values = {
+                1: {"label": 1.25, "score": "0042", "estimate": large, "raw": None},
+                2: {"label": "ABC", "estimate": str(large), "raw": "42"},
+                3: {"label": "0042", "score": large, "raw": float(large)},
+            }
+            assert pool.update_task_results("write", values).succeeded
+            assert pool.reconcile_task_results("verify", values).succeeded
+            for key, change in (
+                (1, {"raw": ""}),
+                (2, {"label": "abc"}),
+                (2, {"raw": 42}),
+                (3, {"label": 42}),
+                (3, {"score": large - 1}),
+                (3, {"raw": large}),
+            ):
+                changed = {key: {**values[key], **change}}
+                receipt = pool.reconcile_task_results("changed", changed)
+                assert receipt.items[0].code == "readback_mismatch"
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("unsupported", [[], {}, 2**80])
+    def test_reconciliation_isolates_unbindable_output(self, task_pool, unsupported):
+        receipt = task_pool.reconcile_task_results(
+            "mixed", {1: {"result": unsupported}, 3: {"result": "已处理"}}
+        )
+        assert receipt.items[0].code == "readback_mismatch"
+        assert receipt.committed_ids == (3,)
+
     def test_reload_task_data(self, task_pool):
         """测试重载任务数据"""
         data = task_pool.reload_task_data(1)
