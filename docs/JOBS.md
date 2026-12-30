@@ -118,6 +118,7 @@ Runner 每扫描一个 datasource cursor page，会先在 `state.json.checkpoint
 - claim 在 mutation 锁内检查 `queued` 和现有 lease，再持久化 lease/running 状态。Worker 使用绑定 owner 的 Repository 写入口；lease 失效或被接管后拒绝修改 state、checkpoint、blob 或 event，并取消旧 runner。
 - Supervisor 正常关闭或任务被中断，保留 `interrupted` 供恢复，不伪装成用户取消。用户已接受取消的状态保留 `cancelling`，恢复时完成取消收敛。
 - command 文件先落盘，状态与 command receipt 在同一个 state 快照提交；中断留下的未确认 command 可以重放，不能仅凭诊断 receipt 文件跳过执行。
+- Supervisor 每轮只启动已核对命令和回执的排队任务。单个任务核对失败或未被扫描到时，该任务保留在磁盘队列，其他任务仍按 FIFO 调度。整轮命令扫描失败时暂停新启动，下一轮重新检查。
 - 显式 resume 接受当前 execution hash；此后运行及自动恢复只接受最近一次成功 resume 的 hash，不接受任意历史 hash。配置发生进一步变化时进入 `blocked`。
 - orphan blob 清理接口默认只预览；显式确认后只删除 state 未引用的文件。PreparedResult 父目录为 symlink 时拒绝读写或清理，防止恢复引用越界。
 

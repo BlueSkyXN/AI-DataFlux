@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from src.control.job_service import JobService
-from src.jobs import JobCommand, JobStatus, ResourceSnapshot
+from src.jobs import JobCommand, JobStatus, ResourceSnapshot, RevisionConflictError
 from src.jobs import SupervisorConflictError
 
 
@@ -298,6 +298,91 @@ def test_cancel_state_and_receipt_share_one_recovery_commit(tmp_path, monkeypatc
     assert service.repository.get_command_receipt(
         state.job_id, command.command_id
     ).accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["receipt", "directory", "commands", "revision", "omitted", "scan"]
+)
+async def test_unchecked_cancel_defers_admission_until_next_cycle(
+    tmp_path, monkeypatch, fault
+):
+    path = _config(tmp_path)
+    service = JobService(str(path))
+    repo = service.repository
+    target, healthy, sibling = (
+        service.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(3)
+    )
+    cancel = JobCommand(str(uuid4()), target, "cancel")
+    repo.add_command(cancel)
+    repo.add_command(JobCommand(str(uuid4()), sibling, "cancel"))
+    started = []
+
+    async def runner(job_id, *_args):
+        started.append(job_id)
+        return JobStatus.COMPLETED
+
+    async def end_cycle():
+        service._stop_event.set()
+
+    async def cycle():
+        service._stop_event.clear()
+        await service._run_owned_loop()
+        await asyncio.gather(*service._tasks.values())
+
+    def fail(*_args, **_kwargs):
+        raise OSError("command read failed")
+
+    monkeypatch.setattr("src.control.job_service.run_processing_job", runner)
+    monkeypatch.setattr(service._stop_event, "wait", end_cycle)
+    monkeypatch.setattr(
+        service.scheduler.probe,
+        "sample",
+        lambda **_: ResourceSnapshot(0, "normal", False),
+    )
+    with monkeypatch.context() as patch:
+        if fault in {"receipt", "commands"}:
+            name = "get_command_receipt" if fault == "receipt" else "list_commands"
+            read = getattr(repo, name)
+            patch.setattr(
+                repo, name, lambda job, *a: fail() if job == target else read(job, *a)
+            )
+        elif fault == "directory":
+            original = repo.commands_dir
+            patch.setattr(
+                repo,
+                "commands_dir",
+                lambda job: tmp_path / "missing" if job == target else original(job),
+            )
+        elif fault == "revision":
+            apply = repo.apply_command
+
+            def conflict(command, **kwargs):
+                if command.job_id == target:
+                    raise RevisionConflictError("concurrent update")
+                return apply(command, **kwargs)
+
+            patch.setattr(repo, "apply_command", conflict)
+        elif fault == "omitted":
+            patch.setattr(repo, "list_job_ids", lambda: [healthy, sibling])
+        else:
+            patch.setattr(service, "_consume_commands", fail)
+        await cycle()
+
+    assert started == ([] if fault == "scan" else [healthy])
+    assert repo.get_state(target).status == JobStatus.QUEUED
+    assert repo.get_command_receipt(target, cancel.command_id) is None
+    assert repo.get_lease(target) is None
+    assert repo.get_state(sibling).status == (
+        JobStatus.QUEUED if fault == "scan" else JobStatus.CANCELLED
+    )
+    await cycle()
+    assert started == [healthy]
+    assert repo.get_state(healthy).status == JobStatus.COMPLETED
+    assert repo.get_state(sibling).status == JobStatus.CANCELLED
+    assert repo.get_state(target).status == JobStatus.CANCELLED
+    assert repo.get_command_receipt(target, cancel.command_id).accepted
 
 
 @pytest.mark.asyncio

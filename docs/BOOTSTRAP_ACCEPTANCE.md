@@ -52,7 +52,7 @@
 | `src/jobs/scheduler.py`、`src/core/scheduler.py` | H2.5 | `UNREVIEWED` | FIFO/资源压力/并发 admission 可预测，无饥饿或超出已批准单机边界 | — | [H2 本地验证](./H2_LOCAL_VALIDATION.md)：FIFO、pressure、active limit、queue drain 通过；缺接受 SHA |
 | `src/gateway/service.py` | H3.1 / H3.2 / H3.4 / H3.5 | `UNREVIEWED` | strict/auto/fallback、Chat/Responses 协议、SSE 生命周期和 error envelope 通过协议矩阵 | — | [当前回归](./V4_LOCAL_VALIDATION.md)、`tests/test_gateway_protocols.py`；本地协议矩阵通过，缺接受 SHA 与真实 provider UAT |
 | `src/gateway/dispatcher.py`、`src/gateway/resolver.py` 及 affinity state | H3.1 / H3.3 | `UNREVIEWED` | capability 匹配、fallback group 边界、`previous_response_id` affinity、TTL/容量/并发和过期语义可验证 | — | [当前回归](./V4_LOCAL_VALIDATION.md)、`tests/test_gateway_protocols.py`；路由与 affinity 测试通过，缺接受 SHA |
-| `src/control/server.py`、`src/control/job_service.py`、`src/control/process_manager.py` | H4.2 | `UNREVIEWED` | local-only、token auth、path containment、ETag/revision、Job/command、进程生命周期和日志合同通过 | — | — |
+| `src/control/server.py`、`src/control/job_service.py`、`src/control/process_manager.py` | H4.2 | `UNREVIEWED` | local-only、token auth、path containment、ETag/revision、Job/command、进程生命周期和日志合同通过 | — | [取消命令核对失败时的调度与下一轮恢复](../tests/test_job_service.py) |
 | `cli.py`、`main.py`、`gateway.py` | H4.1 / H4.2 | `UNREVIEWED` | v4 命令、机器可读 JSON、exit code、help、config 拒绝和 Control/Gateway 启动合同一致 | — | — |
 | `web/` | H4.3 | `UNREVIEWED` | canonical v4 表单/API 类型、关键状态、错误、响应式和实际 Control workflow 通过；无 3.x migration UI | — | — |
 | `.github/workflows/`、`.github/scripts/`、requirements 与 packaging specs | H4.4 / H4.5 | `UNREVIEWED` | exact-head CI、coverage/audit、真实 DB contracts、各平台构建及产物实际执行均有证据 | — | — |

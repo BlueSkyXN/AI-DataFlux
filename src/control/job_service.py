@@ -359,7 +359,12 @@ class JobService:
         interval = self.scheduler.probe.policy.sample_interval_seconds
         while not self._stop_event.is_set():
             await self.recover()
-            self._consume_commands()
+            try:
+                self._consume_commands()
+            except Exception:
+                logging.exception("本轮未完成命令核对，暂停启动新任务")
+                for job_id in self.scheduler.queued_job_ids:
+                    self.scheduler.remove_queued(job_id)
             decision = self.scheduler.tick()
             self._last_snapshot = decision.snapshot
             for job_id, target in decision.targets.items():
@@ -439,21 +444,28 @@ class JobService:
     def _consume_commands(self) -> None:
         """Apply durable commands so standalone Control and Worker cooperate."""
 
+        checked: set[str] = set()
         for state in self.list_states():
             if state.status == JobStatus.CANCELLING:
                 self._cancel_events.setdefault(state.job_id, asyncio.Event()).set()
-            for command in self.repository.list_commands(state.job_id):
-                if (
-                    self.repository.get_command_receipt(
+            try:
+                for command in self.repository.list_commands(state.job_id):
+                    receipt = self.repository.get_command_receipt(
                         state.job_id, command.command_id
                     )
-                    is not None
-                ):
-                    continue
-                try:
-                    self._apply_command(command)
-                except RevisionConflictError:
-                    continue  # 外部 Control 更新了 revision，下轮重新检查。
+                    if receipt is None:
+                        self._apply_command(command)
+            except RevisionConflictError:
+                continue  # 外部 Control 更新了 revision，下轮重新检查。
+            except Exception:
+                logging.warning("Job %s 命令核对失败，下轮重试", state.job_id)
+                continue
+            checked.add(state.job_id)
+
+        # 本轮扫描可能遗漏上轮已排队的任务。仅从内存队列移出，下轮由 recover 重新发现。
+        for job_id in self.scheduler.queued_job_ids:
+            if job_id not in checked:
+                self.scheduler.remove_queued(job_id)
 
     def _release_job(self, job_id: str, task: asyncio.Task) -> None:
         if not task.cancelled():

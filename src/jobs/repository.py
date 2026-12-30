@@ -711,8 +711,11 @@ class FileJobRepository:
         return sorted(
             (
                 JobCommand.from_dict(read_json(path))
-                for path in self.commands_dir(job_id).glob("*.json")
-                if not path.name.endswith(".receipt.json") and not path.is_symlink()
+                # glob 可能吞掉目录读取错误，导致未确认的取消命令被当成空列表。
+                for path in self.commands_dir(job_id).iterdir()
+                if path.match("*.json")
+                and not path.name.endswith(".receipt.json")
+                and not path.is_symlink()
             ),
             key=lambda command: (command.created_at, command.command_id),
         )
