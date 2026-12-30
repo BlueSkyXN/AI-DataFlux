@@ -416,6 +416,47 @@ async def test_unchecked_cancel_defers_admission_until_next_cycle(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["receipt", "directory"])
+async def test_recovery_defers_pending_cancel_if_command_read_fails(
+    tmp_path, monkeypatch, fault
+):
+    path = _config(tmp_path)
+    service = JobService(str(path))
+    repo = service.repository
+    target, healthy = (
+        service.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(2)
+    )
+    running = repo.transition(target, JobStatus.RUNNING)
+    command = JobCommand(str(uuid4()), target, "cancel")
+    repo.add_command(command)
+
+    def fail(*_args):
+        raise OSError("temporary receipt read failure")
+
+    with monkeypatch.context() as patch:
+        if fault == "receipt":
+            patch.setattr(repo, "get_command_receipt", fail)
+        else:
+            original = repo.commands_dir
+            patch.setattr(
+                repo,
+                "commands_dir",
+                lambda job: tmp_path / "missing" if job == target else original(job),
+            )
+        await service.recover()
+        service._consume_commands()
+
+    assert repo.get_state(target) == running
+    assert service.scheduler.queued_job_ids == (healthy,)
+    await service.recover()
+    service._consume_commands()
+    assert repo.get_state(target).status == JobStatus.CANCELLED
+    assert repo.get_command_receipt(target, command.command_id).accepted
+    assert service.scheduler.queued_job_ids == (healthy,)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change", ["cancel", "revision", "lease", "cancel_lease", "block_lease"]
 )

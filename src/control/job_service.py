@@ -321,12 +321,21 @@ class JobService:
                         raise ValueError("job section is required")
                     datasource_type = job_config.datasource.type
                     capabilities = declared_adapter_capabilities(datasource_type)
-                    resumable = (
-                        capabilities.resumable
-                        and capabilities.idempotent_write
-                        and execution_config_hash(root_config, request.config_path)
-                        == self.repository.effective_config_hash(state.job_id)
-                    )
+                    if capabilities.resumable and capabilities.idempotent_write:
+                        current_hash = execution_config_hash(
+                            root_config, request.config_path
+                        )
+                        try:
+                            accepted_hash = self.repository.effective_config_hash(
+                                state.job_id
+                            )
+                        except OSError:
+                            # 此时转为 BLOCKED 会让尚未核清的取消命令被拒绝。
+                            logging.warning(
+                                "Job %s 命令读取失败，下轮再恢复", state.job_id
+                            )
+                            continue
+                        resumable = current_hash == accepted_hash
                 except Exception:
                     logging.warning(
                         "Job %s 自动恢复能力检查失败", state.job_id, exc_info=True
