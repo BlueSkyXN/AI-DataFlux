@@ -84,6 +84,10 @@ class LeaseConflictError(JobRepositoryError):
     """Raised when a fresh lease is already owned by another worker."""
 
 
+class _RecoveryLeaseReadError(OSError):
+    """恢复提交前读取租约失败，尚未写入状态或事件。"""
+
+
 class SupervisorConflictError(JobRepositoryError):
     """同一个 Repository 只能有一个 active supervisor。"""
 
@@ -394,7 +398,12 @@ class FileJobRepository:
         def apply(current: JobState) -> JobState:
             # 租约可单独续期，不会推进 state revision，须在同一把锁内复核。
             if check_lease:
-                lease = self.get_lease(job_id)
+                try:
+                    lease = self.get_lease(job_id)
+                except OSError as error:
+                    raise _RecoveryLeaseReadError(
+                        "cannot verify recovery lease"
+                    ) from error
                 if lease is not None and not lease.is_stale():
                     raise LeaseConflictError("a worker owns the job during recovery")
                 # 四字段重建或手工构造的决策没有评估版本，不能据此撤销已接受的取消。
@@ -473,7 +482,10 @@ class FileJobRepository:
     def get_lease(self, job_id: str) -> JobLease | None:
         self._require_job(job_id)
         path = self.lease_path(job_id)
-        if not path.exists():
+        # exists() 可能掩盖 stat 的 I/O 错误。只有文件确实不存在才表示无租约。
+        try:
+            path.stat()
+        except FileNotFoundError:
             return None
         return JobLease.from_dict(read_json(path))
 

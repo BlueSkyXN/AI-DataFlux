@@ -616,6 +616,111 @@ def test_rejected_command_does_not_change_terminal_finish_time(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["initial", "locked"])
+@pytest.mark.parametrize("cancelling", [False, True])
+async def test_recovery_defers_only_job_with_unreadable_lease(
+    tmp_path, monkeypatch, fail_at, cancelling
+):
+    import src.jobs.repository as module
+
+    path = _config(tmp_path)
+    control = JobService(str(path))
+    service = JobService(str(path))
+    repo = control.repository
+    healthy, target = (
+        control.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(2)
+    )
+    before = repo.transition(target, JobStatus.RUNNING)
+    if cancelling:
+        before = control.cancel(target)
+    lease = repo.acquire_lease(target, "stale", now=0)
+    events = repo.list_events(target)
+    read = module.read_json
+    attempts = 0
+
+    def fail_once(file):
+        nonlocal attempts
+        if file == repo.lease_path(target):
+            attempts += 1
+            if attempts == fail_at:
+                raise OSError("temporary lease read failure")
+        return read(file)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "read_json", fail_once)
+        await service.recover()
+    assert attempts == fail_at
+    assert repo.get_state(target) == before
+    assert repo.get_lease(target) == lease
+    assert repo.list_events(target) == events
+    assert service.scheduler.queued_job_ids == (healthy,)
+
+    await service.recover()
+    expected = JobStatus.CANCELLED if cancelling else JobStatus.QUEUED
+    assert repo.get_state(target).status == expected
+    assert (target in service.scheduler.queued_job_ids) == (not cancelling)
+
+
+@pytest.mark.asyncio
+async def test_recovery_does_not_treat_lease_stat_error_as_absence(
+    tmp_path, monkeypatch
+):
+    import errno
+    from pathlib import Path
+
+    service = JobService(str(_config(tmp_path)))
+    repo = service.repository
+    job = service.submit(root_id="project", relative_path="config.yaml").job_id
+    before = repo.transition(job, JobStatus.RUNNING)
+    lease = repo.acquire_lease(job, "owner")
+    stat = Path.stat
+
+    def fail_lease_stat(path, *args, **kwargs):
+        if path == repo.lease_path(job):
+            # Path.exists() 会把部分 stat 错误当作文件不存在。
+            raise OSError(errno.EBADF, "lease stat failed")
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", fail_lease_stat)
+        await service.recover()
+    assert repo.get_state(job) == before
+    assert repo.get_lease(job) == lease
+    assert job not in service.scheduler.queued_job_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["state", "event"])
+async def test_recovery_propagates_writes_after_lease_check(
+    tmp_path, monkeypatch, failure
+):
+    import src.jobs.repository as module
+
+    service = JobService(str(_config(tmp_path)))
+    repo = service.repository
+    job = service.submit(root_id="project", relative_path="config.yaml").job_id
+    before = repo.transition(job, JobStatus.RUNNING)
+    repo.acquire_lease(job, "stale", now=0)
+    events = repo.list_events(job)
+    target = repo.state_path(job) if failure == "state" else repo.events_path(job)
+
+    def fail_write(file, _payload):
+        assert file == target
+        raise OSError("recovery write failed")
+
+    write = "atomic_write_json" if failure == "state" else "append_jsonl"
+    monkeypatch.setattr(module, write, fail_write)
+    with pytest.raises(OSError, match="recovery write failed"):
+        await service.recover()
+    assert repo.list_events(job) == events
+    if failure == "state":
+        assert repo.get_state(job) == before
+    else:
+        assert repo.get_state(job).status == JobStatus.QUEUED
+
+
+@pytest.mark.asyncio
 async def test_running_supervisor_retries_recovery_when_old_lease_expires(
     tmp_path, monkeypatch
 ):

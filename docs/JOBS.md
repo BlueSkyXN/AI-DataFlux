@@ -162,6 +162,7 @@ data: {"seq":12,"ts":...,"type":"status_changed",...}
 - Worker 持有 `lease.json`，默认心跳 5 秒，30 秒无心跳视为 stale。
 - `running/interrupted` 且无有效 lease 时，自动恢复要求数据源支持恢复和幂等写入、配置可用且执行摘要一致，否则进入 `blocked`。已接受取消的 `cancelling` 在无有效 lease 时转为 `cancelled`。
 - 自动恢复核对已接受的配置摘要时，若读取命令或回执遇到 I/O 错误，Supervisor 保留任务状态，下一轮重试。提交恢复结果前，Repository 在同一把 mutation 锁内复核评估时的 revision 和当前 lease。状态已变化或 Worker 已取得有效租约时，Supervisor 保留现状，下一轮重新评估。
+- 首次检查或提交前复核租约时，若发生读取 I/O 错误，Supervisor 仅推迟当前任务的恢复，下一轮重新检查。其他任务继续运行。状态和事件写入失败仍会报错。
 - 调用 `apply_recovery_decision()` 时，直接传入 `evaluate_recovery()` 返回的对象才能核对评估时的 revision。用 `dataclasses.replace()`、`asdict()` 或四个公开字段重建的决策不带该版本。提交时仍会检查有效租约，并以 `RevisionConflictError` 拒绝与当前取消状态冲突的决策。
 - cancel 是合作式的。`cancelling` 不等于已取消，要以最终 `cancelled/failed` 状态为准。
 - 显式 resume 只接受 `blocked`、`interrupted`、`failed`。resume command 会记录操作者接受的当前 `accepted_config_sha256` 并重新入队，因此它与要求原始 hash 不变的自动恢复规则不同。

@@ -34,6 +34,7 @@ from src.jobs import (
     ResourceScheduler,
     RevisionConflictError,
 )
+from src.jobs.repository import _RecoveryLeaseReadError
 
 MAX_JOB_MAX_IN_FLIGHT = 10_000
 _ALLOWED_JOB_OPTIONS = frozenset({"max_in_flight"})
@@ -272,6 +273,9 @@ class JobService:
                 expected_revision=state.revision,
                 check_lease=True,
             )
+        except _RecoveryLeaseReadError:
+            logging.warning("Job %s 提交恢复前无法复核租约，下轮重试", state.job_id)
+            return False
         except (RevisionConflictError, LeaseConflictError):
             # 外部控制进程或 Worker 已推进状态，下一轮按新快照重新评估。
             return False
@@ -309,7 +313,11 @@ class JobService:
                 JobStatus.INTERRUPTED,
             }:
                 continue
-            lease = self.repository.get_lease(state.job_id)
+            try:
+                lease = self.repository.get_lease(state.job_id)
+            except OSError:
+                logging.warning("Job %s 暂时无法读取租约，下轮再恢复", state.job_id)
+                continue
             if lease is not None and not lease.is_stale():
                 continue
             if state.status == JobStatus.CANCELLING:
