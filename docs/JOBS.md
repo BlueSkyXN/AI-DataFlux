@@ -115,9 +115,11 @@ Runner 每扫描一个 datasource cursor page，会先在 `state.json.checkpoint
 - CSV/Excel 恢复先核对已有输出的输入身份和已确认结果，再以输出文件重建工作表。已确认输出丢失或被修改会阻止恢复，不会跳过旧记录后把它们覆盖为空。
 - 文件任务在扫描/恢复前取得规范化输出路径的排他锁，直到关闭任务池才释放。不同 Repository 中的同目标任务也不能同时写入；冲突明确失败/阻止启动，不让两个旧 DataFrame 相互覆盖。锁文件保留不代表锁仍被持有。
 - Sheet 没有原生稳定行 ID；当前恢复要求输入顺序及内容保持一致。运行期间也应保持输入结构不变，不宣称对并发人工插行提供事务隔离。
-- claim 在 mutation 锁内检查 `queued` 和现有 lease，再持久化 lease/running 状态。Worker 使用绑定 owner 的 Repository 写入口；lease 失效或被接管后拒绝修改 state、checkpoint、blob 或 event，并取消旧 runner。
+- claim 在 mutation 锁内检查 `queued`、现有 lease 和未确认的取消命令，再持久化 lease/running 状态。扫描后新落盘的取消命令若尚无回执，Worker 暂不领取，留待 Supervisor 核对。Worker 使用绑定 owner 的 Repository 写入口；lease 失效或被接管后拒绝修改 state、checkpoint、blob 或 event，并取消旧 runner。
 - Supervisor 正常关闭或任务被中断，保留 `interrupted` 供恢复，不伪装成用户取消。用户已接受取消的状态保留 `cancelling`，恢复时完成取消收敛。
 - command 文件先落盘，状态与 command receipt 在同一个 state 快照提交；中断留下的未确认 command 可以重放，不能仅凭诊断 receipt 文件跳过执行。
+- Worker 中断后，尚无回执的取消命令保留到任务恢复再处理。任务仍为 `interrupted` 时，Supervisor 暂缓重放该取消命令；任务重新排队后，先核对取消，再决定能否领取。已有的拒绝回执继续有效。
+- Supervisor 每轮只启动已核对命令和回执的排队任务。单个任务核对失败或未被扫描到时，该任务保留在磁盘队列，其他任务仍按 FIFO 调度。整轮命令扫描失败时暂停新启动，下一轮重新检查。
 - 显式 resume 接受当前 execution hash；此后运行及自动恢复只接受最近一次成功 resume 的 hash，不接受任意历史 hash。配置发生进一步变化时进入 `blocked`。
 - orphan blob 清理接口默认只预览；显式确认后只删除 state 未引用的文件。PreparedResult 父目录为 symlink 时拒绝读写或清理，防止恢复引用越界。
 
@@ -158,7 +160,10 @@ data: {"seq":12,"ts":...,"type":"status_changed",...}
 - FIFO 调度，`max_active_jobs: auto` 默认上限为 `min(4, max(1, cpu_count // 2))`。
 - CPU、内存比例或剩余内存触发 pressure 时，只会合作式下调已运行 Job 的 target concurrency，不抢占或强杀任务。
 - Worker 持有 `lease.json`，默认心跳 5 秒，30 秒无心跳视为 stale。
-- `running/cancelling/interrupted` 且 lease 失效时，仅在 config 存在且 hash 一致时重回 `queued`；否则进入 `blocked`。
+- `running/interrupted` 且无有效 lease 时，自动恢复要求数据源支持恢复和幂等写入、配置可用且执行摘要一致，否则进入 `blocked`。已接受取消的 `cancelling` 在无有效 lease 时转为 `cancelled`。
+- 自动恢复核对已接受的配置摘要时，若读取命令或回执遇到 I/O 错误，Supervisor 保留任务状态，下一轮重试。提交恢复结果前，Repository 在同一把 mutation 锁内复核评估时的 revision 和当前 lease。状态已变化或 Worker 已取得有效租约时，Supervisor 保留现状，下一轮重新评估。
+- 首次检查或提交前复核租约时，若发生读取 I/O 错误，Supervisor 仅推迟当前任务的恢复，下一轮重新检查。其他任务继续运行。状态和事件写入失败仍会报错。
+- 调用 `apply_recovery_decision()` 时，直接传入 `evaluate_recovery()` 返回的对象才能核对评估时的 revision。用 `dataclasses.replace()`、`asdict()` 或四个公开字段重建的决策不带该版本。提交时仍会检查有效租约，并以 `RevisionConflictError` 拒绝与当前取消状态冲突的决策。
 - cancel 是合作式的。`cancelling` 不等于已取消，要以最终 `cancelled/failed` 状态为准。
 - 显式 resume 只接受 `blocked`、`interrupted`、`failed`。resume command 会记录操作者接受的当前 `accepted_config_sha256` 并重新入队，因此它与要求原始 hash 不变的自动恢复规则不同。
 

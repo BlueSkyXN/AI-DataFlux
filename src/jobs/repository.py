@@ -84,6 +84,10 @@ class LeaseConflictError(JobRepositoryError):
     """Raised when a fresh lease is already owned by another worker."""
 
 
+class _RecoveryLeaseReadError(OSError):
+    """恢复提交前读取租约失败，尚未写入状态或事件。"""
+
+
 class SupervisorConflictError(JobRepositoryError):
     """同一个 Repository 只能有一个 active supervisor。"""
 
@@ -372,9 +376,43 @@ class FileJobRepository:
     ) -> JobState:
         """Transition status and maintain start/finish timestamps."""
 
+        return self._transition(
+            job_id,
+            status,
+            last_error=last_error,
+            expected_revision=expected_revision,
+            check_lease=False,
+        )
+
+    def _transition(
+        self,
+        job_id: str,
+        status: JobStatus,
+        *,
+        last_error: str | None,
+        expected_revision: int | None,
+        check_lease: bool,
+    ) -> JobState:
         now = utc_timestamp()
 
         def apply(current: JobState) -> JobState:
+            # 租约可单独续期，不会推进 state revision，须在同一把锁内复核。
+            if check_lease:
+                try:
+                    lease = self.get_lease(job_id)
+                except OSError as error:
+                    raise _RecoveryLeaseReadError(
+                        "cannot verify recovery lease"
+                    ) from error
+                if lease is not None and not lease.is_stale():
+                    raise LeaseConflictError("a worker owns the job during recovery")
+                # 四字段重建或手工构造的决策没有评估版本，不能据此撤销已接受的取消。
+                if (
+                    expected_revision is None
+                    and current.status in {JobStatus.CANCELLING, JobStatus.CANCELLED}
+                    and status not in {current.status, JobStatus.CANCELLED}
+                ):
+                    raise RevisionConflictError("recovery conflicts with cancellation")
             target = status
             if current.status == JobStatus.CANCELLING:
                 if status in TERMINAL_JOB_STATUSES or status == JobStatus.BLOCKED:
@@ -444,7 +482,10 @@ class FileJobRepository:
     def get_lease(self, job_id: str) -> JobLease | None:
         self._require_job(job_id)
         path = self.lease_path(job_id)
-        if not path.exists():
+        # exists() 可能掩盖 stat 的 I/O 错误。只有文件确实不存在才表示无租约。
+        try:
+            path.stat()
+        except FileNotFoundError:
             return None
         return JobLease.from_dict(read_json(path))
 
@@ -498,6 +539,13 @@ class FileJobRepository:
             existing = self.get_lease(job_id)
             if existing is not None and not existing.is_stale():
                 raise LeaseConflictError("job has an active claim")
+            # 扫描后仍可能有取消命令落盘，状态和回执却未能一起提交。
+            if any(
+                command.type == "cancel"
+                and state.command_receipts.get(command.command_id) is None
+                for command in self.list_commands(job_id)
+            ):
+                raise LeaseConflictError("job has a pending cancel command")
             now = utc_timestamp()
             lease = JobLease(
                 job_id=job_id,
@@ -711,8 +759,11 @@ class FileJobRepository:
         return sorted(
             (
                 JobCommand.from_dict(read_json(path))
-                for path in self.commands_dir(job_id).glob("*.json")
-                if not path.name.endswith(".receipt.json") and not path.is_symlink()
+                # glob 可能吞掉目录读取错误，导致未确认的取消命令被当成空列表。
+                for path in self.commands_dir(job_id).iterdir()
+                if path.match("*.json")
+                and not path.name.endswith(".receipt.json")
+                and not path.is_symlink()
             ),
             key=lambda command: (command.created_at, command.command_id),
         )
@@ -842,7 +893,7 @@ class FileJobRepository:
         state = self.get_state(job_id)
         request = self.get_request(job_id)
         if state.is_terminal:
-            return RecoveryDecision(job_id, False, state.status, "terminal")
+            return RecoveryDecision._from_state(state, False, state.status, "terminal")
 
         lease = self.get_lease(job_id)
         current_time = utc_timestamp() if now is None else now
@@ -851,7 +902,13 @@ class FileJobRepository:
             and lease is not None
             and not lease.is_stale(current_time)
         ):
-            return RecoveryDecision(job_id, False, state.status, "lease_active")
+            return RecoveryDecision._from_state(
+                state, False, state.status, "lease_active"
+            )
+        if state.status == JobStatus.CANCELLING:
+            return RecoveryDecision._from_state(
+                state, False, JobStatus.CANCELLED, "cancel_converged"
+            )
 
         resumable = (
             bool(is_resumable(state, request))
@@ -859,16 +916,26 @@ class FileJobRepository:
             else bool(is_resumable)
         )
         if resumable:
-            return RecoveryDecision(job_id, True, JobStatus.QUEUED, "resumable")
-        return RecoveryDecision(job_id, False, JobStatus.BLOCKED, "not_resumable")
+            return RecoveryDecision._from_state(
+                state, True, JobStatus.QUEUED, "resumable"
+            )
+        return RecoveryDecision._from_state(
+            state, False, JobStatus.BLOCKED, "not_resumable"
+        )
 
     def apply_recovery_decision(self, decision: RecoveryDecision) -> JobState:
         """Persist a previously evaluated recovery decision."""
 
-        state = self.transition(
+        state = self._transition(
             decision.job_id,
             decision.target_status,
-            last_error=None if decision.recover else decision.reason,
+            last_error=(
+                None
+                if decision.recover or decision.target_status == JobStatus.CANCELLED
+                else decision.reason
+            ),
+            expected_revision=decision._expected_revision,
+            check_lease=True,
         )
         self.append_event(
             decision.job_id,

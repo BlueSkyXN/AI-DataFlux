@@ -8,8 +8,8 @@ import pytest
 import yaml
 
 from src.control.job_service import JobService
-from src.jobs import JobCommand, JobStatus, ResourceSnapshot
-from src.jobs import SupervisorConflictError
+from src.jobs import JobCommand, JobStatus, ResourceSnapshot, RevisionConflictError
+from src.jobs import LeaseConflictError, SupervisorConflictError
 
 
 def _config(tmp_path):
@@ -76,6 +76,36 @@ def test_invalid_persisted_max_in_flight_blocks_only_that_job(tmp_path):
     blocked = service.repository.get_state(state.job_id)
     assert blocked.status == JobStatus.BLOCKED
     assert blocked.last_error == "invalid_job_options"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("discover", [False, True])
+async def test_invalid_options_cannot_overwrite_concurrent_cancel(
+    tmp_path, monkeypatch, discover
+):
+    path = _config(tmp_path)
+    control = JobService(str(path))
+    worker = JobService(str(path))
+    request = control.repository.new_request(
+        mode="background",
+        config_path=str(path),
+        config_sha256="a" * 64,
+        options={"max_in_flight": "invalid"},
+    )
+    control.repository.create_job(request)
+    update = worker.repository.update_state
+
+    def cancel_before_update(job_id, *args, **kwargs):
+        control.cancel(job_id)
+        return update(job_id, *args, **kwargs)
+
+    monkeypatch.setattr(worker.repository, "update_state", cancel_before_update)
+    if discover:
+        worker._discover_queued_jobs()
+    else:
+        await worker.recover()
+    assert control.repository.get_state(request.job_id).status == JobStatus.CANCELLED
+    assert not worker.scheduler.queued_job_ids
 
 
 @pytest.mark.parametrize(
@@ -301,6 +331,264 @@ def test_cancel_state_and_receipt_share_one_recovery_commit(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["receipt", "directory", "commands", "revision", "omitted", "scan"]
+)
+async def test_unchecked_cancel_defers_admission_until_next_cycle(
+    tmp_path, monkeypatch, fault
+):
+    path = _config(tmp_path)
+    service = JobService(str(path))
+    repo = service.repository
+    target, healthy, sibling = (
+        service.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(3)
+    )
+    cancel = JobCommand(str(uuid4()), target, "cancel")
+    repo.add_command(cancel)
+    repo.add_command(JobCommand(str(uuid4()), sibling, "cancel"))
+    started = []
+
+    async def runner(job_id, *_args):
+        started.append(job_id)
+        return JobStatus.COMPLETED
+
+    async def end_cycle():
+        service._stop_event.set()
+
+    async def cycle():
+        service._stop_event.clear()
+        await service._run_owned_loop()
+        await asyncio.gather(*service._tasks.values())
+
+    def fail(*_args, **_kwargs):
+        raise OSError("command read failed")
+
+    monkeypatch.setattr("src.control.job_service.run_processing_job", runner)
+    monkeypatch.setattr(service._stop_event, "wait", end_cycle)
+    monkeypatch.setattr(
+        service.scheduler.probe,
+        "sample",
+        lambda **_: ResourceSnapshot(0, "normal", False),
+    )
+    with monkeypatch.context() as patch:
+        if fault in {"receipt", "commands"}:
+            name = "get_command_receipt" if fault == "receipt" else "list_commands"
+            read = getattr(repo, name)
+            patch.setattr(
+                repo, name, lambda job, *a: fail() if job == target else read(job, *a)
+            )
+        elif fault == "directory":
+            original = repo.commands_dir
+            patch.setattr(
+                repo,
+                "commands_dir",
+                lambda job: tmp_path / "missing" if job == target else original(job),
+            )
+        elif fault == "revision":
+            apply = repo.apply_command
+
+            def conflict(command, **kwargs):
+                if command.job_id == target:
+                    raise RevisionConflictError("concurrent update")
+                return apply(command, **kwargs)
+
+            patch.setattr(repo, "apply_command", conflict)
+        elif fault == "omitted":
+            patch.setattr(repo, "list_job_ids", lambda: [healthy, sibling])
+        else:
+            patch.setattr(service, "_consume_commands", fail)
+        await cycle()
+
+    assert started == ([] if fault == "scan" else [healthy])
+    assert repo.get_state(target).status == JobStatus.QUEUED
+    assert repo.get_command_receipt(target, cancel.command_id) is None
+    assert repo.get_lease(target) is None
+    assert repo.get_state(sibling).status == (
+        JobStatus.QUEUED if fault == "scan" else JobStatus.CANCELLED
+    )
+    await cycle()
+    assert started == [healthy]
+    assert repo.get_state(healthy).status == JobStatus.COMPLETED
+    assert repo.get_state(sibling).status == JobStatus.CANCELLED
+    assert repo.get_state(target).status == JobStatus.CANCELLED
+    assert repo.get_command_receipt(target, cancel.command_id).accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["receipt", "directory"])
+async def test_recovery_defers_pending_cancel_if_command_read_fails(
+    tmp_path, monkeypatch, fault
+):
+    path = _config(tmp_path)
+    service = JobService(str(path))
+    repo = service.repository
+    target, healthy = (
+        service.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(2)
+    )
+    running = repo.transition(target, JobStatus.RUNNING)
+    command = JobCommand(str(uuid4()), target, "cancel")
+    repo.add_command(command)
+
+    def fail(*_args):
+        raise OSError("temporary receipt read failure")
+
+    with monkeypatch.context() as patch:
+        if fault == "receipt":
+            patch.setattr(repo, "get_command_receipt", fail)
+        else:
+            original = repo.commands_dir
+            patch.setattr(
+                repo,
+                "commands_dir",
+                lambda job: tmp_path / "missing" if job == target else original(job),
+            )
+        await service.recover()
+        service._consume_commands()
+
+    assert repo.get_state(target) == running
+    assert service.scheduler.queued_job_ids == (healthy,)
+    await service.recover()
+    service._consume_commands()
+    assert repo.get_state(target).status == JobStatus.CANCELLED
+    assert repo.get_command_receipt(target, command.command_id).accepted
+    assert service.scheduler.queued_job_ids == (healthy,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["commands", "receipt", "interrupted_during_scan"])
+async def test_interrupted_worker_keeps_unconfirmed_cancel_until_recovery(
+    tmp_path, monkeypatch, fault
+):
+    path = _config(tmp_path)
+    control = JobService(str(path))
+    service = JobService(str(path))
+    repo = service.repository
+    target, healthy = (
+        control.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(2)
+    )
+    running = repo.transition(target, JobStatus.RUNNING)
+    cancel = JobCommand(str(uuid4()), target, "cancel")
+    repo.add_command(cancel)
+
+    def fail(*_args):
+        raise OSError("temporary command read failure")
+
+    if fault == "interrupted_during_scan":
+        # 命令扫描已看到 running，随后 Worker 中断，旧快照不能生成拒绝回执。
+        read = repo.get_command_receipt
+
+        def interrupt(job_id, command_id):
+            control.repository.transition(job_id, JobStatus.INTERRUPTED)
+            return read(job_id, command_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "get_command_receipt", interrupt)
+            service._consume_commands()
+    else:
+        repo.transition(target, JobStatus.INTERRUPTED)
+        with monkeypatch.context() as patch:
+            name = "list_commands" if fault == "commands" else "get_command_receipt"
+            patch.setattr(repo, name, fail)
+            await service.recover()
+        # 同一轮的命令消费已经可以读到文件。
+        service._consume_commands()
+        assert service.scheduler.queued_job_ids == (healthy,)
+
+    state = repo.get_state(target)
+    assert state.status == JobStatus.INTERRUPTED
+    assert repo.get_command_receipt(target, cancel.command_id) is None
+    assert state.revision == running.revision + 1
+    await service.recover()
+    assert repo.get_state(target).status == JobStatus.QUEUED
+    with pytest.raises(LeaseConflictError):
+        repo.claim_job(target, "early-worker")
+    assert repo.get_lease(target) is None
+    service._consume_commands()
+    assert repo.get_state(target).status == JobStatus.CANCELLED
+    assert repo.get_command_receipt(target, cancel.command_id).accepted
+    assert service.scheduler.queued_job_ids == (healthy,)
+
+
+@pytest.mark.asyncio
+async def test_confirmed_rejection_does_not_cancel_recovered_job(tmp_path):
+    service = JobService(str(_config(tmp_path)))
+    repo = service.repository
+    job = service.submit(root_id="project", relative_path="config.yaml").job_id
+    repo.transition(job, JobStatus.INTERRUPTED)
+    with pytest.raises(ValueError, match="不能取消"):
+        service.cancel(job)
+    (command,) = repo.list_commands(job)
+    rejected = repo.get_command_receipt(job, command.command_id)
+    assert not rejected.accepted
+
+    await service.recover()
+    service._consume_commands()
+    assert service.scheduler.queued_job_ids == (job,)
+    assert repo.claim_job(job, "worker").status == JobStatus.RUNNING
+    assert repo.get_command_receipt(job, command.command_id) == rejected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["cancel", "revision", "lease", "cancel_lease", "block_lease"]
+)
+async def test_recovery_rechecks_snapshot_and_lease_before_transition(
+    tmp_path, monkeypatch, change
+):
+    path = _config(tmp_path)
+    control = JobService(str(path))
+    worker = JobService(str(path))
+    other = control.repository
+    healthy, job_id = (
+        control.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(2)
+    )
+    other.transition(job_id, JobStatus.RUNNING)
+    if change == "cancel_lease":
+        control.cancel(job_id)
+    if change == "block_lease":
+        config = yaml.safe_load(path.read_text())
+        config["job"]["prompt"]["template"] = "changed {record_json}"
+        path.write_text(yaml.safe_dump(config))
+
+    previous = worker.repository.update_state
+    observed = []
+
+    def interleave(job, *args, **kwargs):
+        # 评估结束后、进入 mutation 锁前，另一个进程提交取消、更新状态或取得租约。
+        if job == job_id:
+            if change == "cancel":
+                control.cancel(job)
+            elif change == "revision":
+                other.update_state(job, lambda current: current)
+            else:
+                other.acquire_lease(job, "new-owner")
+            observed.append(other.get_state(job))
+        return previous(job, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.repository, "update_state", interleave)
+        await worker.recover()
+    assert observed == [other.get_state(job_id)]
+    assert worker.scheduler.queued_job_ids == (healthy,)
+    if change.endswith("lease"):
+        assert other.get_lease(job_id).owner_id == "new-owner"
+        other.release_lease(job_id, "new-owner")
+
+    await worker.recover()
+    expected = {
+        "cancel": JobStatus.CANCELLED,
+        "cancel_lease": JobStatus.CANCELLED,
+        "block_lease": JobStatus.BLOCKED,
+    }.get(change, JobStatus.QUEUED)
+    assert other.get_state(job_id).status == expected
+    assert (job_id in worker.scheduler.queued_job_ids) == (expected == JobStatus.QUEUED)
+
+
+@pytest.mark.asyncio
 async def test_resumed_config_hash_remains_valid_during_crash_recovery(tmp_path):
     path = _config(tmp_path)
     service = JobService(str(path))
@@ -325,6 +613,111 @@ def test_rejected_command_does_not_change_terminal_finish_time(tmp_path):
     actual = service.repository.get_state(state.job_id)
     assert actual.status == JobStatus.COMPLETED
     assert actual.finished_at == completed.finished_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["initial", "locked"])
+@pytest.mark.parametrize("cancelling", [False, True])
+async def test_recovery_defers_only_job_with_unreadable_lease(
+    tmp_path, monkeypatch, fail_at, cancelling
+):
+    import src.jobs.repository as module
+
+    path = _config(tmp_path)
+    control = JobService(str(path))
+    service = JobService(str(path))
+    repo = control.repository
+    healthy, target = (
+        control.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(2)
+    )
+    before = repo.transition(target, JobStatus.RUNNING)
+    if cancelling:
+        before = control.cancel(target)
+    lease = repo.acquire_lease(target, "stale", now=0)
+    events = repo.list_events(target)
+    read = module.read_json
+    attempts = 0
+
+    def fail_once(file):
+        nonlocal attempts
+        if file == repo.lease_path(target):
+            attempts += 1
+            if attempts == fail_at:
+                raise OSError("temporary lease read failure")
+        return read(file)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "read_json", fail_once)
+        await service.recover()
+    assert attempts == fail_at
+    assert repo.get_state(target) == before
+    assert repo.get_lease(target) == lease
+    assert repo.list_events(target) == events
+    assert service.scheduler.queued_job_ids == (healthy,)
+
+    await service.recover()
+    expected = JobStatus.CANCELLED if cancelling else JobStatus.QUEUED
+    assert repo.get_state(target).status == expected
+    assert (target in service.scheduler.queued_job_ids) == (not cancelling)
+
+
+@pytest.mark.asyncio
+async def test_recovery_does_not_treat_lease_stat_error_as_absence(
+    tmp_path, monkeypatch
+):
+    import errno
+    from pathlib import Path
+
+    service = JobService(str(_config(tmp_path)))
+    repo = service.repository
+    job = service.submit(root_id="project", relative_path="config.yaml").job_id
+    before = repo.transition(job, JobStatus.RUNNING)
+    lease = repo.acquire_lease(job, "owner")
+    stat = Path.stat
+
+    def fail_lease_stat(path, *args, **kwargs):
+        if path == repo.lease_path(job):
+            # Path.exists() 会把部分 stat 错误当作文件不存在。
+            raise OSError(errno.EBADF, "lease stat failed")
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", fail_lease_stat)
+        await service.recover()
+    assert repo.get_state(job) == before
+    assert repo.get_lease(job) == lease
+    assert job not in service.scheduler.queued_job_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["state", "event"])
+async def test_recovery_propagates_writes_after_lease_check(
+    tmp_path, monkeypatch, failure
+):
+    import src.jobs.repository as module
+
+    service = JobService(str(_config(tmp_path)))
+    repo = service.repository
+    job = service.submit(root_id="project", relative_path="config.yaml").job_id
+    before = repo.transition(job, JobStatus.RUNNING)
+    repo.acquire_lease(job, "stale", now=0)
+    events = repo.list_events(job)
+    target = repo.state_path(job) if failure == "state" else repo.events_path(job)
+
+    def fail_write(file, _payload):
+        assert file == target
+        raise OSError("recovery write failed")
+
+    write = "atomic_write_json" if failure == "state" else "append_jsonl"
+    monkeypatch.setattr(module, write, fail_write)
+    with pytest.raises(OSError, match="recovery write failed"):
+        await service.recover()
+    assert repo.list_events(job) == events
+    if failure == "state":
+        assert repo.get_state(job) == before
+    else:
+        assert repo.get_state(job).status == JobStatus.QUEUED
 
 
 @pytest.mark.asyncio

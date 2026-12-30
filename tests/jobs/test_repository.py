@@ -1,6 +1,6 @@
 """Behavior tests for the durable file Job Repository."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 
@@ -14,6 +14,7 @@ from src.jobs import (
     JobCommand,
     JobStatus,
     LeaseConflictError,
+    RecoveryDecision,
     RevisionConflictError,
     SHARD_SCHEMA_VERSION,
     ShardState,
@@ -162,6 +163,24 @@ def test_lease_conflict_heartbeat_staleness_and_takeover(
     assert takeover.owner_id == "worker-b"
 
 
+def test_claim_rechecks_cancel_published_after_command_scan(repository, created_job):
+    job_id = created_job.job_id
+    assert repository.list_commands(job_id) == []
+    control = FileJobRepository(repository.root)
+    cancel = JobCommand("late-cancel", job_id, "cancel")
+    control.add_command(cancel)
+    before = repository.get_state(job_id)
+
+    with pytest.raises(LeaseConflictError):
+        repository.claim_job(job_id, "worker")
+    assert repository.get_state(job_id) == before
+    assert repository.get_lease(job_id) is None
+
+    # 已经明确拒绝的历史命令不应阻止后续领取。
+    control.save_command_receipt(CommandReceipt(cancel.command_id, job_id, False))
+    assert repository.claim_job(job_id, "worker").status == JobStatus.RUNNING
+
+
 def test_recovery_uses_injected_resumability_decision(
     repository: FileJobRepository, created_job
 ):
@@ -181,6 +200,99 @@ def test_recovery_uses_injected_resumability_decision(
     blocked = repository.evaluate_recovery(created_job.job_id, False, now=200.0)
     assert blocked.recover is False
     assert blocked.target_status == JobStatus.BLOCKED
+
+
+@pytest.mark.parametrize("change", ["cancel", "revision", "lease"])
+def test_recovery_decision_cannot_replace_newer_state_or_lease(
+    repository, created_job, change
+):
+    job_id = created_job.job_id
+    running = repository.transition(job_id, JobStatus.RUNNING)
+    decision = repository.evaluate_recovery(job_id, True)
+    other = FileJobRepository(repository.root)
+    if change == "lease":
+        other.acquire_lease(job_id, "new-owner")
+        conflict = LeaseConflictError
+    elif change == "cancel":
+        other.apply_command(
+            JobCommand("cancel", job_id, "cancel"),
+            target=JobStatus.CANCELLING,
+            expected_revision=running.revision,
+            message="cancelling",
+        )
+        conflict = RevisionConflictError
+    else:
+        other.update_state(job_id, lambda current: current)
+        conflict = RevisionConflictError
+    before = other.get_state(job_id)
+    events = other.list_events(job_id)
+    with pytest.raises(conflict):
+        repository.apply_recovery_decision(decision)
+    assert other.get_state(job_id) == before
+    assert other.list_events(job_id) == events
+
+
+@pytest.mark.parametrize("resumable", [True, False])
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("copy", ["replace", "asdict"])
+def test_rebuilt_recovery_cannot_overwrite_accepted_cancel(
+    repository, created_job, resumable, running, copy
+):
+    job_id = created_job.job_id
+    if running:
+        repository.transition(job_id, JobStatus.RUNNING)
+    original = repository.evaluate_recovery(job_id, resumable)
+    decision = (
+        replace(original) if copy == "replace" else RecoveryDecision(**asdict(original))
+    )
+    other = FileJobRepository(repository.root)
+    status = JobStatus.CANCELLING if running else JobStatus.CANCELLED
+    before, receipt = other.apply_command(
+        JobCommand("cancel", job_id, "cancel"),
+        target=status,
+        expected_revision=other.get_state(job_id).revision,
+        message=status.value,
+    )
+    events = other.list_events(job_id)
+    with pytest.raises(RevisionConflictError):
+        repository.apply_recovery_decision(decision)
+    assert other.get_state(job_id) == before
+    assert other.get_command_receipt(job_id, "cancel") == receipt
+    assert other.list_events(job_id) == events
+
+    # 按当前取消状态重新评估后，仍可正常完成取消。
+    fresh = repository.evaluate_recovery(job_id, True)
+    cancelled = repository.apply_recovery_decision(replace(fresh))
+    assert cancelled.status == JobStatus.CANCELLED
+
+
+def test_four_field_recovery_respects_lease_and_rejected_cancel(
+    repository, created_job
+):
+    job_id = created_job.job_id
+    state = repository.transition(job_id, JobStatus.INTERRUPTED)
+    before, rejected = repository.apply_command(
+        JobCommand("cancel", job_id, "cancel"),
+        target=None,
+        expected_revision=state.revision,
+        message="job_not_cancellable",
+    )
+    decision = RecoveryDecision(job_id, True, JobStatus.QUEUED, "manual")
+    repository.acquire_lease(job_id, "worker")
+    with pytest.raises(LeaseConflictError):
+        repository.apply_recovery_decision(decision)
+    assert repository.get_state(job_id) == before
+    repository.release_lease(job_id, "worker")
+    assert repository.apply_recovery_decision(decision).status == JobStatus.QUEUED
+    assert repository.get_command_receipt(job_id, "cancel") == rejected
+
+
+def test_recovery_of_accepted_cancel_does_not_requeue(repository, created_job):
+    job_id = created_job.job_id
+    repository.transition(job_id, JobStatus.CANCELLING)
+    decision = repository.evaluate_recovery(job_id, True)
+    assert not decision.recover
+    assert repository.apply_recovery_decision(decision).status == JobStatus.CANCELLED
 
 
 def test_shards_commands_and_command_receipts_round_trip(

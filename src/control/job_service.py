@@ -28,11 +28,13 @@ from src.jobs import (
     JobState,
     JobStatus,
     JobWorker,
+    LeaseConflictError,
     ResourcePolicy,
     ResourceProbe,
     ResourceScheduler,
     RevisionConflictError,
 )
+from src.jobs.repository import _RecoveryLeaseReadError
 
 MAX_JOB_MAX_IN_FLIGHT = 10_000
 _ALLOWED_JOB_OPTIONS = frozenset({"max_in_flight"})
@@ -213,8 +215,11 @@ class JobService:
             raise ValueError(receipt.message)
         return updated
 
-    def _apply_command(self, command: JobCommand) -> tuple[JobState, CommandReceipt]:
-        state = self.repository.get_state(command.job_id)
+    def _apply_command(
+        self, command: JobCommand, *, state: JobState | None = None
+    ) -> tuple[JobState, CommandReceipt]:
+        if state is None:
+            state = self.repository.get_state(command.job_id)
         target = None
         message = "unsupported_command"
         if command.type == "cancel":
@@ -257,6 +262,25 @@ class JobService:
                     ).set()
         return updated, receipt
 
+    def _commit_recovery(
+        self, state: JobState, status: JobStatus, *, last_error: str | None = None
+    ) -> bool:
+        try:
+            self.repository._transition(
+                state.job_id,
+                status,
+                last_error=last_error,
+                expected_revision=state.revision,
+                check_lease=True,
+            )
+        except _RecoveryLeaseReadError:
+            logging.warning("Job %s 提交恢复前无法复核租约，下轮重试", state.job_id)
+            return False
+        except (RevisionConflictError, LeaseConflictError):
+            # 外部控制进程或 Worker 已推进状态，下一轮按新快照重新评估。
+            return False
+        return True
+
     async def recover(self) -> None:
         for state in self.list_states():
             request = self.repository.get_request(state.job_id)
@@ -269,8 +293,9 @@ class JobService:
             try:
                 max_in_flight = _validated_max_in_flight(dict(request.options), 1)
             except ValueError:
-                self.repository.transition(
-                    state.job_id,
+                self.scheduler.remove_queued(state.job_id)
+                self._commit_recovery(
+                    state,
                     JobStatus.BLOCKED,
                     last_error="invalid_job_options",
                 )
@@ -288,13 +313,15 @@ class JobService:
                 JobStatus.INTERRUPTED,
             }:
                 continue
-            lease = self.repository.get_lease(state.job_id)
+            try:
+                lease = self.repository.get_lease(state.job_id)
+            except OSError:
+                logging.warning("Job %s 暂时无法读取租约，下轮再恢复", state.job_id)
+                continue
             if lease is not None and not lease.is_stale():
                 continue
             if state.status == JobStatus.CANCELLING:
-                self.repository.transition(
-                    state.job_id, JobStatus.CANCELLED, expected_revision=state.revision
-                )
+                self._commit_recovery(state, JobStatus.CANCELLED)
                 continue
             resumable = False
             if Path(request.config_path).is_file():
@@ -305,23 +332,32 @@ class JobService:
                         raise ValueError("job section is required")
                     datasource_type = job_config.datasource.type
                     capabilities = declared_adapter_capabilities(datasource_type)
-                    resumable = (
-                        capabilities.resumable
-                        and capabilities.idempotent_write
-                        and execution_config_hash(root_config, request.config_path)
-                        == self.repository.effective_config_hash(state.job_id)
-                    )
+                    if capabilities.resumable and capabilities.idempotent_write:
+                        current_hash = execution_config_hash(
+                            root_config, request.config_path
+                        )
+                        try:
+                            accepted_hash = self.repository.effective_config_hash(
+                                state.job_id
+                            )
+                        except OSError:
+                            # 此时转为 BLOCKED 会让尚未核清的取消命令被拒绝。
+                            logging.warning(
+                                "Job %s 命令读取失败，下轮再恢复", state.job_id
+                            )
+                            continue
+                        resumable = current_hash == accepted_hash
                 except Exception:
                     logging.warning(
                         "Job %s 自动恢复能力检查失败", state.job_id, exc_info=True
                     )
             status = JobStatus.QUEUED if resumable else JobStatus.BLOCKED
-            self.repository.transition(
-                state.job_id,
+            committed = self._commit_recovery(
+                state,
                 status,
                 last_error=None if resumable else "automatic_recovery_blocked",
             )
-            if resumable:
+            if committed and resumable:
                 self.scheduler.enqueue(
                     state.job_id,
                     created_at=state.created_at,
@@ -359,7 +395,12 @@ class JobService:
         interval = self.scheduler.probe.policy.sample_interval_seconds
         while not self._stop_event.is_set():
             await self.recover()
-            self._consume_commands()
+            try:
+                self._consume_commands()
+            except Exception:
+                logging.exception("本轮未完成命令核对，暂停启动新任务")
+                for job_id in self.scheduler.queued_job_ids:
+                    self.scheduler.remove_queued(job_id)
             decision = self.scheduler.tick()
             self._last_snapshot = decision.snapshot
             for job_id, target in decision.targets.items():
@@ -424,8 +465,8 @@ class JobService:
                 max_in_flight = _validated_max_in_flight(dict(request.options), 1)
             except ValueError:
                 self.scheduler.remove_queued(state.job_id)
-                self.repository.transition(
-                    state.job_id,
+                self._commit_recovery(
+                    state,
                     JobStatus.BLOCKED,
                     last_error="invalid_job_options",
                 )
@@ -439,21 +480,37 @@ class JobService:
     def _consume_commands(self) -> None:
         """Apply durable commands so standalone Control and Worker cooperate."""
 
+        checked: set[str] = set()
         for state in self.list_states():
             if state.status == JobStatus.CANCELLING:
                 self._cancel_events.setdefault(state.job_id, asyncio.Event()).set()
-            for command in self.repository.list_commands(state.job_id):
-                if (
-                    self.repository.get_command_receipt(
+            try:
+                for command in self.repository.list_commands(state.job_id):
+                    receipt = self.repository.get_command_receipt(
                         state.job_id, command.command_id
                     )
-                    is not None
-                ):
-                    continue
-                try:
-                    self._apply_command(command)
-                except RevisionConflictError:
-                    continue  # 外部 Control 更新了 revision，下轮重新检查。
+                    if receipt is not None:
+                        continue
+                    # 运行中落盘的取消可能尚无回执，等中断任务恢复后再处理。
+                    if (
+                        command.type == "cancel"
+                        and state.status == JobStatus.INTERRUPTED
+                    ):
+                        break
+                    # 沿用核对时的版本。若此时 Worker 刚中断，提交会因版本冲突而推迟。
+                    state, _ = self._apply_command(command, state=state)
+                else:
+                    checked.add(state.job_id)
+            except RevisionConflictError:
+                continue  # 外部 Control 更新了 revision，下轮重新检查。
+            except Exception:
+                logging.warning("Job %s 命令核对失败，下轮重试", state.job_id)
+                continue
+
+        # 本轮扫描可能遗漏上轮已排队的任务。仅从内存队列移出，下轮由 recover 重新发现。
+        for job_id in self.scheduler.queued_job_ids:
+            if job_id not in checked:
+                self.scheduler.remove_queued(job_id)
 
     def _release_job(self, job_id: str, task: asyncio.Task) -> None:
         if not task.cancelled():

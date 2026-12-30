@@ -662,6 +662,48 @@ async def test_write_exception_is_reconciled_without_reissuing_write():
 
 
 @pytest.mark.asyncio
+async def test_sqlite_lost_receipt_only_retries_unwritten_rows(tmp_path, monkeypatch):
+    from src.data.sqlite import SQLiteTaskPool
+
+    path = tmp_path / "lost-receipt.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        CREATE TABLE tasks (id INTEGER PRIMARY KEY, input TEXT, result TEXT);
+        INSERT INTO tasks VALUES (1, 'a', NULL), (2, 'b', NULL), (3, 'c', NULL);
+        """
+    )
+    connection.close()
+    pool = SQLiteTaskPool(path, "tasks", ["input"], {"answer": "result"})
+    write = pool.write_results
+    batches = []
+
+    async def lose_first_receipt(batch_id, results):
+        batches.append(set(results))
+        if len(batches) == 1:
+            # 模拟前两条已落盘、第三条尚未写入时连接断开。
+            receipt = await write(batch_id, {k: results[k] for k in (1, 2)})
+            assert receipt.succeeded
+            raise ConnectionError("receipt lost")
+        return await write(batch_id, results)
+
+    monkeypatch.setattr(pool, "write_results", lose_first_receipt)
+    processor = _writeback_processor(pool)
+    processor.writeback_backoff_initial_seconds = 0
+    try:
+        outcome = await processor._commit_prepared_results(
+            {
+                k: PreparedResult.create(k, {"answer": value})
+                for k, value in enumerate((42, True, 1.25), start=1)
+            }
+        )
+        assert outcome.committed == {1, 2, 3}
+        assert batches == [{1, 2, 3}, {3}]
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
 async def test_reconciliation_budget_exhaustion_becomes_unresolved(monkeypatch):
     reconciliations = 0
 

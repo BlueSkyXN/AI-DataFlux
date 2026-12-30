@@ -38,6 +38,7 @@ SQLite 数据源任务池单元测试
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import threading
 
 import pytest
@@ -142,6 +143,143 @@ def test_sqlite_failed_constructor_closes_allocated_connection(tracked_sqlite):
     with pytest.raises(ValueError, match="不存在"):
         SQLiteTaskPool(path, "missing", ["input"], {"answer": "output"})
     assert_connections_closed(opened)
+
+
+@pytest.mark.parametrize(
+    "answer,missing_row,action",
+    [
+        pytest.param(7, False, sqlite3.SQLITE_DENY, id="commit-number"),
+        pytest.param("7", False, sqlite3.SQLITE_DENY, id="commit-text"),
+        pytest.param(7, True, sqlite3.SQLITE_DENY, id="statement-rollback"),
+        pytest.param(7, False, sqlite3.SQLITE_IGNORE, id="ignored-commit"),
+        pytest.param(7, True, sqlite3.SQLITE_IGNORE, id="ignored-rollback"),
+    ],
+)
+def test_sqlite_open_transaction_cannot_confirm_write(
+    tracked_sqlite, answer, missing_row, action
+):
+    path, opened = tracked_sqlite
+    pool = SQLiteTaskPool(path, "tasks", ["input"], {"answer": "output"})
+    writer = opened[0]
+    results = {1: {"answer": answer}}
+    if missing_row:
+        results[2] = {"answer": "missing"}
+
+    def interrupt_transaction_end(code, operation, *_):
+        if code == sqlite3.SQLITE_TRANSACTION and operation in ("COMMIT", "ROLLBACK"):
+            return action
+        return sqlite3.SQLITE_OK
+
+    query = "SELECT output FROM tasks WHERE id = 1"
+    try:
+        writer.set_authorizer(interrupt_transaction_end)
+        write = pool.update_task_results("write", results)
+        expected = "rollback_failed" if missing_row else "commit_outcome_unknown"
+        assert all(item.code == expected for item in write.items)
+        assert writer.in_transaction
+        assert writer.execute(query).fetchone()[0] == "7"
+        with closing(sqlite3.connect(path)) as reader:
+            assert reader.execute(query).fetchone()[0] is None
+
+        checked = pool.reconcile_task_results("check", results)
+        for receipt in (write, checked):
+            assert receipt.atomic
+            assert [item.record_id for item in receipt.items] == list(results)
+            assert all(
+                item.disposition == CommitDisposition.INDETERMINATE
+                for item in receipt.items
+            )
+    finally:
+        pool.close()
+    with closing(sqlite3.connect(path)) as reader:
+        assert reader.execute(query).fetchone()[0] is None
+
+
+def test_sqlite_next_batch_waits_for_previous_rollback(tracked_sqlite):
+    path, opened = tracked_sqlite
+    pool = SQLiteTaskPool(path, "tasks", ["input"], {"answer": "output"})
+    writer = opened[0]
+
+    def refuse_end(code, operation, *_):
+        if code == sqlite3.SQLITE_TRANSACTION and operation in ("COMMIT", "ROLLBACK"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    try:
+        writer.execute("INSERT INTO tasks VALUES (2, 'next', NULL)")
+        writer.set_authorizer(refuse_end)
+        first = pool.update_task_results("first", {1: {"answer": "uncommitted"}})
+        assert first.items[0].disposition == CommitDisposition.INDETERMINATE
+        second = {2: {"answer": "done"}}
+        blocked = pool.update_task_results("blocked", second)
+        assert blocked.items[0].disposition == CommitDisposition.INDETERMINATE
+        query = "SELECT output FROM tasks WHERE id = 2"
+        assert writer.execute(query).fetchone()[0] is None
+        # Python 3.10 不支持用 None 移除授权回调，恢复时显式放行。
+        writer.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+        assert pool.update_task_results("next", second).committed_ids == (2,)
+    finally:
+        pool.close()
+    with closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("SELECT output FROM tasks ORDER BY id").fetchall() == [
+            (None,),
+            ("done",),
+        ]
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("get_total_task_count", ()),
+        ("get_processed_task_count", ()),
+        ("get_id_boundaries", ()),
+        ("initialize_shard", (0, 1, 2)),
+        ("reload_task_data", (1,)),
+        ("sample_unprocessed_rows", (2,)),
+        ("sample_processed_rows", (2,)),
+        ("fetch_all_rows", (["input"],)),
+        ("fetch_all_processed_rows", (["output"],)),
+    ],
+)
+def test_sqlite_reads_restore_committed_snapshot(tracked_sqlite, method, args):
+    path, opened = tracked_sqlite
+    pool = SQLiteTaskPool(path, "tasks", ["input"], {"answer": "output"})
+    writer = opened[0]
+    try:
+        read = getattr(pool, method)
+        expected = read(*args)
+        writer.execute("BEGIN")
+        writer.execute("UPDATE tasks SET input='pending', output='draft'")
+        writer.execute("INSERT INTO tasks VALUES (2, 'extra', 'draft')")
+        assert read(*args) == expected
+        assert not writer.in_transaction
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [sqlite3.SQLITE_DENY, sqlite3.SQLITE_IGNORE])
+async def test_sqlite_blocks_scan_and_reload_until_rollback(tracked_sqlite, action):
+    path, opened = tracked_sqlite
+    pool = SQLiteTaskPool(path, "tasks", ["input"], {"answer": "output"})
+    writer = opened[0]
+
+    def prevent_rollback(code, operation, *_):
+        if code == sqlite3.SQLITE_TRANSACTION and operation == "ROLLBACK":
+            return action
+        return sqlite3.SQLITE_OK
+
+    try:
+        writer.execute("BEGIN")
+        writer.execute("UPDATE tasks SET input='pending'")
+        writer.set_authorizer(prevent_rollback)
+        with pytest.raises(sqlite3.Error):
+            await pool.scan(None, 1)
+        with pytest.raises(sqlite3.Error):
+            await pool.reload([1])
+        assert writer.in_transaction
+    finally:
+        await pool.aclose()
 
 
 @pytest.mark.asyncio
@@ -524,6 +662,52 @@ class TestSQLiteTaskPool:
         ]
         assert receipt.items[1].code == "readback_mismatch"
         assert receipt.items[2].code == "record_not_found"
+
+    def test_reconciliation_respects_column_affinity_and_exact_text(self, tmp_path):
+        path = tmp_path / "affinity.db"
+        connection = sqlite3.connect(path)
+        connection.executescript(
+            """
+            CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY, input TEXT, label TEXT COLLATE NOCASE,
+                score INTEGER, estimate REAL, raw BLOB
+            );
+            INSERT INTO tasks (id, input) VALUES (1, 'a'), (2, 'b'), (3, 'c');
+            """
+        )
+        connection.close()
+        columns = {key: key for key in ("label", "score", "estimate", "raw")}
+        pool = SQLiteTaskPool(path, "tasks", ["input"], columns)
+        try:
+            large = 2**53 + 1
+            values = {
+                1: {"label": 1.25, "score": "0042", "estimate": large, "raw": None},
+                2: {"label": "ABC", "estimate": str(large), "raw": "42"},
+                3: {"label": "0042", "score": large, "raw": float(large)},
+            }
+            assert pool.update_task_results("write", values).succeeded
+            assert pool.reconcile_task_results("verify", values).succeeded
+            for key, change in (
+                (1, {"raw": ""}),
+                (2, {"label": "abc"}),
+                (2, {"raw": 42}),
+                (3, {"label": 42}),
+                (3, {"score": large - 1}),
+                (3, {"raw": large}),
+            ):
+                changed = {key: {**values[key], **change}}
+                receipt = pool.reconcile_task_results("changed", changed)
+                assert receipt.items[0].code == "readback_mismatch"
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("unsupported", [[], {}, 2**80])
+    def test_reconciliation_isolates_unbindable_output(self, task_pool, unsupported):
+        receipt = task_pool.reconcile_task_results(
+            "mixed", {1: {"result": unsupported}, 3: {"result": "已处理"}}
+        )
+        assert receipt.items[0].code == "readback_mismatch"
+        assert receipt.committed_ids == (3,)
 
     def test_reload_task_data(self, task_pool):
         """测试重载任务数据"""
