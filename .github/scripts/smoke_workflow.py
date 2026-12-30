@@ -107,7 +107,7 @@ def request(url, *, method="GET", payload=None, authorized=True, headers=None):
         return json.loads(response.read())
 
 
-def _trace_summary(path: Path) -> dict:
+def _trace_summary(path: Path, returncode=None) -> dict:
     # 独立打开，避免移动子进程仍在写入的日志句柄。只读取有界尾部。
     limit = 32 * 1024
     with path.open("rb") as stream:
@@ -136,10 +136,15 @@ def _trace_summary(path: Path) -> dict:
         summary["exception"], kind, number = errors[-1]
         if kind:
             summary[kind] = int(number)
+    # cli.py 会捕获命令异常，只识别固定前缀，不转发异常正文。
+    elif path.stem == "worker" and re.search(r"(?m)^Worker failed:", tail):
+        summary["category"] = "worker_failed"
+    elif returncode and re.search(r"(?m)^ERROR: \S", tail):
+        summary["category"] = "cli_error"
     return summary
 
 
-def _failure_summary(error: Exception, logs) -> dict:
+def _failure_summary(error: Exception, logs, processes=()) -> dict:
     report = {"stage": "workflow"}
     server_error = isinstance(error, HTTPError) and 500 <= error.code < 600
     if isinstance(error, HTTPError):
@@ -149,23 +154,37 @@ def _failure_summary(error: Exception, logs) -> dict:
             if re.search(r"/api/v1/jobs/[0-9a-f-]{36}$", error.geturl())
             else "http"
         )
-    for log in logs:
+    for index, log in enumerate(logs):
         path = Path(log.name)
         if path.stem not in {"worker", "gateway", "gui"}:
             continue
+        # 日志先于 Popen 创建，启动失败时最后一份日志可能还没有对应进程。
+        status = {}
+        if index < len(processes):
+            with suppress(OSError):
+                code = processes[index].poll()
+                status["exited"] = code is not None
+                if code is not None:
+                    status["returncode"] = code
         # ASGI 可能先发出 500，再写入异常。只等 Control 日志，累计最多 0.5 秒。
         wait = server_error and path.stem == "gui"
         for delay in ((0, 0.025, 0.075, 0.15, 0.25) if wait else (0,)):
             if delay:
                 time.sleep(delay)
             try:
-                summary = _trace_summary(path)
+                summary = _trace_summary(path, status.get("returncode"))
             except OSError:
                 summary = {"log": "unavailable"}
             if "exception" in summary:
-                break
-        if summary:
-            report[path.stem] = summary
+                # 旧异常不能提前结束本次 Job 详情请求的等待，也不能冒充它的错误。
+                if not (wait and report["stage"] == "job_status") or any(
+                    frame.startswith("api_v1_get_job:")
+                    for frame in summary.get("frames", ())
+                ):
+                    break
+                summary = {}
+        if summary or status:
+            report[path.stem] = {**status, **summary}
     return report
 
 
@@ -284,7 +303,10 @@ def environment(binary=None, *, separate_worker=False):
         except Exception as error:
             # 诊断失败不能替换原始错误，也不重试业务请求。
             with suppress(Exception):
-                print(json.dumps(_failure_summary(error, logs)), file=sys.stderr)
+                print(
+                    json.dumps(_failure_summary(error, logs, processes)),
+                    file=sys.stderr,
+                )
             raise
         finally:
             for process in reversed(processes):
