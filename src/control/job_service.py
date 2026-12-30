@@ -28,6 +28,7 @@ from src.jobs import (
     JobState,
     JobStatus,
     JobWorker,
+    LeaseConflictError,
     ResourcePolicy,
     ResourceProbe,
     ResourceScheduler,
@@ -257,6 +258,22 @@ class JobService:
                     ).set()
         return updated, receipt
 
+    def _commit_recovery(
+        self, state: JobState, status: JobStatus, *, last_error: str | None = None
+    ) -> bool:
+        try:
+            self.repository._transition(
+                state.job_id,
+                status,
+                last_error=last_error,
+                expected_revision=state.revision,
+                check_lease=True,
+            )
+        except (RevisionConflictError, LeaseConflictError):
+            # 外部控制进程或 Worker 已推进状态，下一轮按新快照重新评估。
+            return False
+        return True
+
     async def recover(self) -> None:
         for state in self.list_states():
             request = self.repository.get_request(state.job_id)
@@ -269,8 +286,9 @@ class JobService:
             try:
                 max_in_flight = _validated_max_in_flight(dict(request.options), 1)
             except ValueError:
-                self.repository.transition(
-                    state.job_id,
+                self.scheduler.remove_queued(state.job_id)
+                self._commit_recovery(
+                    state,
                     JobStatus.BLOCKED,
                     last_error="invalid_job_options",
                 )
@@ -292,9 +310,7 @@ class JobService:
             if lease is not None and not lease.is_stale():
                 continue
             if state.status == JobStatus.CANCELLING:
-                self.repository.transition(
-                    state.job_id, JobStatus.CANCELLED, expected_revision=state.revision
-                )
+                self._commit_recovery(state, JobStatus.CANCELLED)
                 continue
             resumable = False
             if Path(request.config_path).is_file():
@@ -316,12 +332,12 @@ class JobService:
                         "Job %s 自动恢复能力检查失败", state.job_id, exc_info=True
                     )
             status = JobStatus.QUEUED if resumable else JobStatus.BLOCKED
-            self.repository.transition(
-                state.job_id,
+            committed = self._commit_recovery(
+                state,
                 status,
                 last_error=None if resumable else "automatic_recovery_blocked",
             )
-            if resumable:
+            if committed and resumable:
                 self.scheduler.enqueue(
                     state.job_id,
                     created_at=state.created_at,
@@ -429,8 +445,8 @@ class JobService:
                 max_in_flight = _validated_max_in_flight(dict(request.options), 1)
             except ValueError:
                 self.scheduler.remove_queued(state.job_id)
-                self.repository.transition(
-                    state.job_id,
+                self._commit_recovery(
+                    state,
                     JobStatus.BLOCKED,
                     last_error="invalid_job_options",
                 )

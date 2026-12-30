@@ -372,9 +372,31 @@ class FileJobRepository:
     ) -> JobState:
         """Transition status and maintain start/finish timestamps."""
 
+        return self._transition(
+            job_id,
+            status,
+            last_error=last_error,
+            expected_revision=expected_revision,
+            check_lease=False,
+        )
+
+    def _transition(
+        self,
+        job_id: str,
+        status: JobStatus,
+        *,
+        last_error: str | None,
+        expected_revision: int | None,
+        check_lease: bool,
+    ) -> JobState:
         now = utc_timestamp()
 
         def apply(current: JobState) -> JobState:
+            # 租约可单独续期，不会推进 state revision，须在同一把锁内复核。
+            if check_lease:
+                lease = self.get_lease(job_id)
+                if lease is not None and not lease.is_stale():
+                    raise LeaseConflictError("a worker owns the job during recovery")
             target = status
             if current.status == JobStatus.CANCELLING:
                 if status in TERMINAL_JOB_STATUSES or status == JobStatus.BLOCKED:
@@ -852,7 +874,7 @@ class FileJobRepository:
         state = self.get_state(job_id)
         request = self.get_request(job_id)
         if state.is_terminal:
-            return RecoveryDecision(job_id, False, state.status, "terminal")
+            return RecoveryDecision._from_state(state, False, state.status, "terminal")
 
         lease = self.get_lease(job_id)
         current_time = utc_timestamp() if now is None else now
@@ -861,7 +883,13 @@ class FileJobRepository:
             and lease is not None
             and not lease.is_stale(current_time)
         ):
-            return RecoveryDecision(job_id, False, state.status, "lease_active")
+            return RecoveryDecision._from_state(
+                state, False, state.status, "lease_active"
+            )
+        if state.status == JobStatus.CANCELLING:
+            return RecoveryDecision._from_state(
+                state, False, JobStatus.CANCELLED, "cancel_converged"
+            )
 
         resumable = (
             bool(is_resumable(state, request))
@@ -869,16 +897,26 @@ class FileJobRepository:
             else bool(is_resumable)
         )
         if resumable:
-            return RecoveryDecision(job_id, True, JobStatus.QUEUED, "resumable")
-        return RecoveryDecision(job_id, False, JobStatus.BLOCKED, "not_resumable")
+            return RecoveryDecision._from_state(
+                state, True, JobStatus.QUEUED, "resumable"
+            )
+        return RecoveryDecision._from_state(
+            state, False, JobStatus.BLOCKED, "not_resumable"
+        )
 
     def apply_recovery_decision(self, decision: RecoveryDecision) -> JobState:
         """Persist a previously evaluated recovery decision."""
 
-        state = self.transition(
+        state = self._transition(
             decision.job_id,
             decision.target_status,
-            last_error=None if decision.recover else decision.reason,
+            last_error=(
+                None
+                if decision.recover or decision.target_status == JobStatus.CANCELLED
+                else decision.reason
+            ),
+            expected_revision=decision._expected_revision,
+            check_lease=True,
         )
         self.append_event(
             decision.job_id,

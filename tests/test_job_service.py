@@ -78,6 +78,36 @@ def test_invalid_persisted_max_in_flight_blocks_only_that_job(tmp_path):
     assert blocked.last_error == "invalid_job_options"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("discover", [False, True])
+async def test_invalid_options_cannot_overwrite_concurrent_cancel(
+    tmp_path, monkeypatch, discover
+):
+    path = _config(tmp_path)
+    control = JobService(str(path))
+    worker = JobService(str(path))
+    request = control.repository.new_request(
+        mode="background",
+        config_path=str(path),
+        config_sha256="a" * 64,
+        options={"max_in_flight": "invalid"},
+    )
+    control.repository.create_job(request)
+    update = worker.repository.update_state
+
+    def cancel_before_update(job_id, *args, **kwargs):
+        control.cancel(job_id)
+        return update(job_id, *args, **kwargs)
+
+    monkeypatch.setattr(worker.repository, "update_state", cancel_before_update)
+    if discover:
+        worker._discover_queued_jobs()
+    else:
+        await worker.recover()
+    assert control.repository.get_state(request.job_id).status == JobStatus.CANCELLED
+    assert not worker.scheduler.queued_job_ids
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -383,6 +413,63 @@ async def test_unchecked_cancel_defers_admission_until_next_cycle(
     assert repo.get_state(sibling).status == JobStatus.CANCELLED
     assert repo.get_state(target).status == JobStatus.CANCELLED
     assert repo.get_command_receipt(target, cancel.command_id).accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["cancel", "revision", "lease", "cancel_lease", "block_lease"]
+)
+async def test_recovery_rechecks_snapshot_and_lease_before_transition(
+    tmp_path, monkeypatch, change
+):
+    path = _config(tmp_path)
+    control = JobService(str(path))
+    worker = JobService(str(path))
+    other = control.repository
+    healthy, job_id = (
+        control.submit(root_id="project", relative_path=path.name).job_id
+        for _ in range(2)
+    )
+    other.transition(job_id, JobStatus.RUNNING)
+    if change == "cancel_lease":
+        control.cancel(job_id)
+    if change == "block_lease":
+        config = yaml.safe_load(path.read_text())
+        config["job"]["prompt"]["template"] = "changed {record_json}"
+        path.write_text(yaml.safe_dump(config))
+
+    previous = worker.repository.update_state
+    observed = []
+
+    def interleave(job, *args, **kwargs):
+        # 评估结束后、进入 mutation 锁前，另一个进程提交取消、更新状态或取得租约。
+        if job == job_id:
+            if change == "cancel":
+                control.cancel(job)
+            elif change == "revision":
+                other.update_state(job, lambda current: current)
+            else:
+                other.acquire_lease(job, "new-owner")
+            observed.append(other.get_state(job))
+        return previous(job, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.repository, "update_state", interleave)
+        await worker.recover()
+    assert observed == [other.get_state(job_id)]
+    assert worker.scheduler.queued_job_ids == (healthy,)
+    if change.endswith("lease"):
+        assert other.get_lease(job_id).owner_id == "new-owner"
+        other.release_lease(job_id, "new-owner")
+
+    await worker.recover()
+    expected = {
+        "cancel": JobStatus.CANCELLED,
+        "cancel_lease": JobStatus.CANCELLED,
+        "block_lease": JobStatus.BLOCKED,
+    }.get(change, JobStatus.QUEUED)
+    assert other.get_state(job_id).status == expected
+    assert (job_id in worker.scheduler.queued_job_ids) == (expected == JobStatus.QUEUED)
 
 
 @pytest.mark.asyncio

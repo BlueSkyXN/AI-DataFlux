@@ -498,6 +498,19 @@ class RecoveryDecision:
     target_status: JobStatus
     reason: str
 
+    @classmethod
+    def _from_state(
+        cls, state: JobState, recover: bool, target: JobStatus, reason: str
+    ) -> RecoveryDecision:
+        # 版本只用于提交本次内存评估，不改变构造参数和序列化字段。
+        decision = cls(state.job_id, recover, target, reason)
+        object.__setattr__(decision, "_revision", state.revision)
+        return decision
+
+    @property
+    def _expected_revision(self) -> int | None:
+        return getattr(self, "_revision", None)
+
 
 @dataclass(frozen=True)
 class PruneCandidate:

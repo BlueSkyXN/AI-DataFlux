@@ -159,7 +159,8 @@ data: {"seq":12,"ts":...,"type":"status_changed",...}
 - FIFO 调度，`max_active_jobs: auto` 默认上限为 `min(4, max(1, cpu_count // 2))`。
 - CPU、内存比例或剩余内存触发 pressure 时，只会合作式下调已运行 Job 的 target concurrency，不抢占或强杀任务。
 - Worker 持有 `lease.json`，默认心跳 5 秒，30 秒无心跳视为 stale。
-- `running/cancelling/interrupted` 且 lease 失效时，仅在 config 存在且 hash 一致时重回 `queued`；否则进入 `blocked`。
+- `running/interrupted` 且无有效 lease 时，自动恢复要求数据源支持恢复和幂等写入、配置可用且执行摘要一致，否则进入 `blocked`。已接受取消的 `cancelling` 在无有效 lease 时转为 `cancelled`。
+- 提交恢复结果前，Repository 在同一把 mutation 锁内复核评估时的 revision 和当前 lease。状态已变化或 Worker 已取得有效租约时，Supervisor 保留现状，下一轮重新评估。
 - cancel 是合作式的。`cancelling` 不等于已取消，要以最终 `cancelled/failed` 状态为准。
 - 显式 resume 只接受 `blocked`、`interrupted`、`failed`。resume command 会记录操作者接受的当前 `accepted_config_sha256` 并重新入队，因此它与要求原始 hash 不变的自动恢复规则不同。
 
