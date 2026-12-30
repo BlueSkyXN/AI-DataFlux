@@ -397,6 +397,13 @@ class FileJobRepository:
                 lease = self.get_lease(job_id)
                 if lease is not None and not lease.is_stale():
                     raise LeaseConflictError("a worker owns the job during recovery")
+                # 四字段重建或手工构造的决策没有评估版本，不能据此撤销已接受的取消。
+                if (
+                    expected_revision is None
+                    and current.status in {JobStatus.CANCELLING, JobStatus.CANCELLED}
+                    and status not in {current.status, JobStatus.CANCELLED}
+                ):
+                    raise RevisionConflictError("recovery conflicts with cancellation")
             target = status
             if current.status == JobStatus.CANCELLING:
                 if status in TERMINAL_JOB_STATUSES or status == JobStatus.BLOCKED:
