@@ -226,6 +226,61 @@ def test_sqlite_next_batch_waits_for_previous_rollback(tracked_sqlite):
         ]
 
 
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("get_total_task_count", ()),
+        ("get_processed_task_count", ()),
+        ("get_id_boundaries", ()),
+        ("initialize_shard", (0, 1, 2)),
+        ("reload_task_data", (1,)),
+        ("sample_unprocessed_rows", (2,)),
+        ("sample_processed_rows", (2,)),
+        ("fetch_all_rows", (["input"],)),
+        ("fetch_all_processed_rows", (["output"],)),
+    ],
+)
+def test_sqlite_reads_restore_committed_snapshot(tracked_sqlite, method, args):
+    path, opened = tracked_sqlite
+    pool = SQLiteTaskPool(path, "tasks", ["input"], {"answer": "output"})
+    writer = opened[0]
+    try:
+        read = getattr(pool, method)
+        expected = read(*args)
+        writer.execute("BEGIN")
+        writer.execute("UPDATE tasks SET input='pending', output='draft'")
+        writer.execute("INSERT INTO tasks VALUES (2, 'extra', 'draft')")
+        assert read(*args) == expected
+        assert not writer.in_transaction
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [sqlite3.SQLITE_DENY, sqlite3.SQLITE_IGNORE])
+async def test_sqlite_blocks_scan_and_reload_until_rollback(tracked_sqlite, action):
+    path, opened = tracked_sqlite
+    pool = SQLiteTaskPool(path, "tasks", ["input"], {"answer": "output"})
+    writer = opened[0]
+
+    def prevent_rollback(code, operation, *_):
+        if code == sqlite3.SQLITE_TRANSACTION and operation == "ROLLBACK":
+            return action
+        return sqlite3.SQLITE_OK
+
+    try:
+        writer.execute("BEGIN")
+        writer.execute("UPDATE tasks SET input='pending'")
+        writer.set_authorizer(prevent_rollback)
+        with pytest.raises(sqlite3.Error):
+            await pool.scan(None, 1)
+        with pytest.raises(sqlite3.Error):
+            await pool.reload([1])
+        assert writer.in_transaction
+    finally:
+        await pool.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_write", [False, True])
 async def test_sqlite_async_close_drains_inflight_transaction(

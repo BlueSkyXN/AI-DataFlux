@@ -149,6 +149,7 @@ WAL 模式优化:
 """
 
 import asyncio
+from contextlib import closing, suppress
 from functools import wraps
 import logging
 import re
@@ -168,6 +169,21 @@ from .contracts import (
 )
 
 IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class _RollbackError(sqlite3.OperationalError):
+    """无法确认任务连接上的事务已回滚。"""
+
+
+def _rollback_transaction(conn: sqlite3.Connection) -> None:
+    try:
+        with closing(conn.cursor()) as cursor:
+            cursor.execute("ROLLBACK")
+        if not conn.in_transaction:
+            return
+    except Exception as error:
+        raise _RollbackError(str(error)) from error
+    raise _RollbackError("SQLite 回滚后事务仍未结束")
 
 
 def _has_real_affinity(declared_type: str) -> bool:
@@ -463,6 +479,13 @@ class SQLiteTaskPool(BaseTaskPool):
             )
         return self._connection
 
+    def _data_connection(self) -> sqlite3.Connection:
+        """新一轮业务读写前先退出上一批残留的事务，避免读取未提交的触发器修改。"""
+        conn = self._get_connection()
+        if conn.in_transaction:
+            _rollback_transaction(conn)
+        return conn
+
     @_sqlite_operation
     def _validate_table(self) -> None:
         """
@@ -473,7 +496,7 @@ class SQLiteTaskPool(BaseTaskPool):
         Raises:
             ValueError: 表不存在
         """
-        conn = self._get_connection()
+        conn = self._data_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
@@ -510,7 +533,7 @@ class SQLiteTaskPool(BaseTaskPool):
         Returns:
             int: 未处理任务数量；查询失败时抛出异常
         """
-        conn = self._get_connection()
+        conn = self._data_connection()
         cursor = conn.cursor()
         try:
             where_clause = self._build_unprocessed_condition()
@@ -535,7 +558,7 @@ class SQLiteTaskPool(BaseTaskPool):
         Returns:
             int: 已处理任务数量；查询失败时抛出异常
         """
-        conn = self._get_connection()
+        conn = self._data_connection()
         cursor = conn.cursor()
         try:
             where_clause = self._build_processed_condition()
@@ -560,7 +583,7 @@ class SQLiteTaskPool(BaseTaskPool):
             表为空或查询失败返回 (0, 0)
         """
         try:
-            conn = self._get_connection()
+            conn = self._data_connection()
             cursor = conn.cursor()
 
             sql = (
@@ -599,7 +622,7 @@ class SQLiteTaskPool(BaseTaskPool):
         shard_tasks: list[tuple[Any, dict[str, Any]]] = []
 
         try:
-            conn = self._get_connection()
+            conn = self._data_connection()
             cursor = conn.cursor()
 
             # 构建查询
@@ -682,7 +705,7 @@ class SQLiteTaskPool(BaseTaskPool):
 
     @_sqlite_operation
     def _scan_page(self, cursor: Any | None, limit: int) -> TaskBatch:
-        connection = self._get_connection()
+        connection = self._data_connection()
         db_cursor = connection.cursor()
         try:
             columns = ", ".join(f"[{col}]" for col in self.select_columns)
@@ -769,28 +792,22 @@ class SQLiteTaskPool(BaseTaskPool):
                 atomic=True,
             )
 
-        conn = self._get_connection()
-        cursor = conn.cursor()
-
-        def rollback() -> WritebackReceipt | None:
-            try:
-                cursor.execute("ROLLBACK")
-                if not conn.in_transaction:
-                    return None
-                message = "SQLite 回滚后事务仍未结束"
-            except Exception as error:
-                message = str(error)
+        def rollback_failed(error: _RollbackError) -> WritebackReceipt:
             return WritebackReceipt.indeterminate(
-                batch_id, results, code="rollback_failed", message=message, atomic=True
+                batch_id,
+                results,
+                code="rollback_failed",
+                message=str(error),
+                atomic=True,
             )
 
+        try:
+            conn = self._data_connection()
+        except _RollbackError as error:
+            return rollback_failed(error)
+        cursor = conn.cursor()
         statement_failure: WritebackItem | None = None
         try:
-            # 任务独占连接。上一批若留下未结束的事务，先确认回滚再开始新批次。
-            if conn.in_transaction:
-                failure = rollback()
-                if failure is not None:
-                    return failure
             cursor.execute("BEGIN TRANSACTION")
             for record_id, values in updates.items():
                 set_parts = [f"[{column}] = ?" for column in values]
@@ -822,9 +839,10 @@ class SQLiteTaskPool(BaseTaskPool):
                     break
 
             if statement_failure is not None:
-                failure = rollback()
-                if failure is not None:
-                    return failure
+                try:
+                    _rollback_transaction(conn)
+                except _RollbackError as error:
+                    return rollback_failed(error)
                 return WritebackReceipt(
                     batch_id=batch_id,
                     submitted_ids=tuple(results),
@@ -851,7 +869,9 @@ class SQLiteTaskPool(BaseTaskPool):
                     raise sqlite3.OperationalError("SQLite 提交后事务仍未结束")
             except Exception as commit_error:
                 if conn.in_transaction:
-                    rollback()
+                    # 即使回滚失败，提交结果也仍然未知，交给回执核对处理。
+                    with suppress(_RollbackError):
+                        _rollback_transaction(conn)
                 return WritebackReceipt.indeterminate(
                     batch_id,
                     results,
@@ -874,6 +894,7 @@ class SQLiteTaskPool(BaseTaskPool):
 
         if not results:
             return WritebackReceipt.committed(batch_id, (), atomic=True)
+        # 核对当前批次不主动回滚，事务未结束时仍返回 INDETERMINATE。
         conn = self._get_connection()
         if conn.in_transaction:
             # 回滚失败后，原连接仍能读到未提交的更新，整批结果都无法据此确认。
@@ -965,7 +986,7 @@ class SQLiteTaskPool(BaseTaskPool):
         Returns:
             dict[str, Any] | None: 输入数据字典，记录不存在返回 None
         """
-        conn = self._get_connection()
+        conn = self._data_connection()
         cursor = conn.cursor()
         try:
             cols_str = ", ".join(f"[{c}]" for c in self.columns_to_extract)
@@ -1061,7 +1082,7 @@ class SQLiteTaskPool(BaseTaskPool):
             采样数据列表 [{column: value, ...}, ...]
         """
         try:
-            conn = self._get_connection()
+            conn = self._data_connection()
             cursor = conn.cursor()
 
             if not self.columns_to_extract:
@@ -1105,7 +1126,7 @@ class SQLiteTaskPool(BaseTaskPool):
             采样数据列表 [{column: value, ...}, ...]，包含输出列
         """
         try:
-            conn = self._get_connection()
+            conn = self._data_connection()
             cursor = conn.cursor()
 
             if not self.write_colnames:
@@ -1149,7 +1170,7 @@ class SQLiteTaskPool(BaseTaskPool):
             所有行的数据列表 [{column: value, ...}, ...]
         """
         try:
-            conn = self._get_connection()
+            conn = self._data_connection()
             cursor = conn.cursor()
 
             if not columns:
@@ -1188,7 +1209,7 @@ class SQLiteTaskPool(BaseTaskPool):
             已处理行的数据列表 [{column: value, ...}, ...]
         """
         try:
-            conn = self._get_connection()
+            conn = self._data_connection()
             cursor = conn.cursor()
 
             if not columns:

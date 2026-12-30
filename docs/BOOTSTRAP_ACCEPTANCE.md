@@ -42,7 +42,7 @@
 | `src/data/contracts.py`、`src/data/base.py` | H1.2 | `REVISED_AND_ACCEPTED` | `WritebackReceipt` 逐记录、可校验、冲突 fail closed；只有 `COMMITTED` 增加 persisted | `eb9ebb5d32471c9b54503b57dec23b8418ce200c` | [H1 local validation](./H1_LOCAL_VALIDATION.md) |
 | `src/data/mysql.py` | H1.3 | `UNREVIEWED` | 在 disposable real MySQL 上验证事务、`FOUND_ROWS`、rowcount、rollback、commit unknown 和 readback 合同 | — | 本地 mock 合同通过；真实 MySQL integration 本轮 `SKIPPED` |
 | `src/data/postgresql.py` | H1.3 | `UNREVIEWED` | 在 disposable real PostgreSQL 上验证事务、rowcount、rollback、commit unknown 和 readback 合同 | — | 本地 mock 合同通过；真实 PostgreSQL integration 本轮 `SKIPPED` |
-| `src/data/sqlite.py` | H1.3 | `UNREVIEWED` | 事务、按列类型核对回执、多数据库任务隔离与关闭隔离 | — | [多库隔离](./V4_LOCAL_VALIDATION.md)；[未结束事务、列类型和文本差异](../tests/test_sqlite_pool.py)；[部分写入后回执丢失的对照](../tests/core/test_processor_recovery.py) |
+| `src/data/sqlite.py` | H1.3 | `UNREVIEWED` | 事务、按列类型核对回执、多数据库任务隔离与关闭隔离 | — | [多库隔离](./V4_LOCAL_VALIDATION.md)；[未结束事务、列类型和文本差异](../tests/test_sqlite_pool.py)；[跨页读取与触发器回滚](../tests/jobs/test_job_runner.py)；[部分写入后回执丢失的对照](../tests/core/test_processor_recovery.py) |
 | `src/data/excel.py` 及 CSV 路径 | H1.4 / H2.3 | `UNREVIEWED` | 原有原子写回/readback 合同加上分离输入输出恢复、已提交结果保持、输入身份和同目标隔离 | — | 历史 [H1 local validation](./H1_LOCAL_VALIDATION.md) 未覆盖恢复覆盖反例；当前补充回归见 [正确性修复轮](./V4_LOCAL_VALIDATION.md) |
 | `src/data/feishu/bitable.py`、`src/data/feishu/sheet.py` | H1.4 | `UNREVIEWED` | 分页、分块、限流、逐记录 receipt、确认不明和真实授权环境 UAT 均有证据 | — | mock contract 通过；没有测试应用/测试表，真实 UAT 未执行 |
 | `src/jobs/models.py`、`src/jobs/io.py` | H2.1 / H2.3 | `UNREVIEWED` | Repository schema 独立版本化；原子文件语义、PreparedResult 引用/hash、终态优先级和损坏处理符合合同 | — | [H2 本地验证](./H2_LOCAL_VALIDATION.md)：state schema 2、revision、身份与恢复引用校验通过；缺接受 SHA |

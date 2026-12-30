@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
@@ -62,6 +63,76 @@ def _repository_with_job(tmp_path, suffix=".csv", in_place=False, datasource=Non
     )
     repository.create_job(request)
     return repository, request, config_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_sqlite_next_page_uses_only_committed_trigger_changes(
+    tmp_path, monkeypatch, interrupt
+):
+    from src.data.sqlite import SQLiteConnectionManager
+
+    db = tmp_path / "trigger.db"
+    with closing(sqlite3.connect(db)) as seed:
+        seed.executescript(
+            """
+            CREATE TABLE tasks (id INTEGER PRIMARY KEY, input TEXT, result TEXT);
+            INSERT INTO tasks VALUES (1, 'first', NULL), (2, 'second', NULL);
+            CREATE TRIGGER change_next AFTER UPDATE OF result ON tasks WHEN NEW.id=1
+            BEGIN UPDATE tasks SET input='pending' WHERE id=2; END;
+            """
+        )
+    repository, request, _ = _repository_with_job(
+        tmp_path,
+        datasource={"type": "sqlite", "db_path": str(db), "table_name": "tasks"},
+    )
+    denied = ["COMMIT", "ROLLBACK"] if interrupt else []
+    original = SQLiteConnectionManager._open_connection
+
+    def authorize(code, operation, *_):
+        if code == sqlite3.SQLITE_TRANSACTION and denied and operation == denied[0]:
+            denied.pop(0)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def open_connection(path):
+        connection = original(path)
+        connection.set_authorizer(authorize)
+        return connection
+
+    calls = []
+
+    async def echo(_self, _session, record_id, row):
+        calls.append(row["input"])
+        return TaskSuccess(
+            PreparedResult.create(record_id, {"answer": "echo-" + row["input"]})
+        )
+
+    monkeypatch.setattr(
+        SQLiteConnectionManager, "_open_connection", staticmethod(open_connection)
+    )
+    monkeypatch.setattr(job_runner.UniversalAIProcessor, "_process_one_record", echo)
+    monkeypatch.setattr(
+        job_runner.UniversalAIProcessor, "_writeback_backoff", AsyncMock()
+    )
+    result = await JobWorker(repository, job_runner.run_processing_job).run(
+        request.job_id
+    )
+    assert not denied
+    expected = "second" if interrupt else "pending"
+    assert calls == ["first", expected]
+    with closing(sqlite3.connect(db)) as reader:
+        rows = reader.execute("SELECT input, result FROM tasks ORDER BY id").fetchall()
+    assert rows == [
+        ("first", None if interrupt else "echo-first"),
+        (expected, "echo-" + expected),
+    ]
+    counts = repository.get_state(request.job_id).counts
+    assert counts.persisted == (1 if interrupt else 2)
+    assert counts.unresolved_writes == int(interrupt)
+    assert result.status == (
+        JobStatus.COMPLETED_WITH_UNRESOLVED_WRITES if interrupt else JobStatus.COMPLETED
+    )
 
 
 @pytest.mark.asyncio
